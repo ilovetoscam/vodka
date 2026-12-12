@@ -2380,7 +2380,8 @@ fn proxy_dispatches_synthetic_frames_with_and_without_ui() {
     }, D3D12_RESOURCE_STATE_RENDER_TARGET).unwrap();
     let depth = make(DXGI_FORMAT_R32_FLOAT);
     let motion = make(DXGI_FORMAT_R16G16_FLOAT);
-    let ui = make(format);
+    let base = make(format);
+    let top = make(format);
     let context = Arc::new(Context::make(size, format, size, flags(false, false, false, format)).unwrap());
     println!("FG provider {}", context.provider);
     let index = Generator::Fsr.index();
@@ -2405,6 +2406,8 @@ fn proxy_dispatches_synthetic_frames_with_and_without_ui() {
             RUNNING.store(index as u32 + 1, Relaxed);
             GENERATED_EACH.store(1, Relaxed);
         }
+        let mut presenting = Presenting::new(host, &chain, (size, format)).unwrap();
+        let ui = presenting.proxy_ui_for(size, format).unwrap();
         let first = chain.GetLastPresentCount().unwrap();
         for n in 0..6u64 {
             if pacing {
@@ -2414,18 +2417,19 @@ fn proxy_dispatches_synthetic_frames_with_and_without_ui() {
             let list: ID3D12GraphicsCommandList =
                 device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
             if n == 0 {
-                for (slot, resource, color, state) in [
-                    (0, &depth, [0.5; 4], INPUT_REST),
-                    (1, &motion, [0.0; 4], INPUT_REST),
-                    (2, &ui, [0.0, 0.25, 0.0, 0.25], PROXY_UI_REST),
+                for (resource, color, state) in [
+                    (&depth, [0.5; 4], INPUT_REST),
+                    (&motion, [0.0; 4], INPUT_REST),
+                    (&base, [0.5, 0.0, 0.0, 0.5], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+                    (&top, [0.0, 0.25, 0.0, 0.25], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
                 ] {
-                    list.ClearRenderTargetView(host.rtv(slot, Some(resource), None), &color, None);
+                    list.ClearRenderTargetView(host.transient_rtv(resource), &color, None);
                     list.ResourceBarrier(&[transition(resource, D3D12_RESOURCE_STATE_RENDER_TARGET, state)]);
                 }
             }
             let back: ID3D12Resource = chain.GetBuffer(chain.GetCurrentBackBufferIndex()).unwrap();
             list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
-            list.ClearRenderTargetView(host.rtv(3, Some(&back), None), &[n as f32 * 0.1, 0.0, 0.25, 1.0], None);
+            list.ClearRenderTargetView(host.transient_rtv(&back), &[n as f32 * 0.1, 0.0, 0.25, 1.0], None);
             list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT)]);
             let frame = Frame {
                 swap_chain: chain.as_raw(), depth: &depth, vectors: &motion, picture: &back, output: None,
@@ -2435,9 +2439,28 @@ fn proxy_dispatches_synthetic_frames_with_and_without_ui() {
             };
             proxy.arm(&context).unwrap();
             context.generate(&list, &frame, true).unwrap();
+            let has_ui = (2..4).contains(&n);
+            let pixels = has_ui.then(|| {
+                let rt = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                let copy = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                list.ResourceBarrier(&[transition(&ui, PROXY_UI_REST, rt)]);
+                if n == 3 {
+                    let srv = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                    list.ResourceBarrier(&[transition(&base, srv, rt)]);
+                    list.ClearRenderTargetView(host.transient_rtv(&base), &[0.0; 4], None);
+                    list.ResourceBarrier(&[transition(&base, rt, srv)]);
+                }
+                assert!(crate::planes::record(host, &list, &ui, size, format, &base, format, false));
+                if n == 2 {
+                    assert!(crate::planes::record(host, &list, &ui, size, format, &top, format, true));
+                }
+                list.ResourceBarrier(&[transition(&ui, rt, copy)]);
+                let read = crate::capture::read_back(device, &list, &ui).unwrap();
+                list.ResourceBarrier(&[transition(&ui, copy, PROXY_UI_REST)]);
+                read
+            });
             list.Close().unwrap();
             queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
-            let has_ui = (2..4).contains(&n);
             assert!(proxy.register_ui(has_ui.then_some(&ui)));
             if pacing {
                 crate::antilag::end_rendering(&chain, true);
@@ -2451,6 +2474,18 @@ fn proxy_dispatches_synthetic_frames_with_and_without_ui() {
                 std::thread::sleep(Duration::from_millis(1));
             }
             assert_eq!(fence.GetCompletedValue(), n + 1);
+            if let Some((buffer, layout)) = pixels {
+                let mut ptr = std::ptr::null_mut();
+                buffer.Map(0, None, Some(&mut ptr)).unwrap();
+                let expected = if n == 2 { [96, 64, 0, 160] } else { [0; 4] };
+                for y in 0..size[1] {
+                    let offset = layout.Offset + u64::from(y) * u64::from(layout.Footprint.RowPitch);
+                    let row = std::slice::from_raw_parts(ptr.cast::<[u8; 4]>().add(offset as usize / 4), size[0] as usize);
+                    assert!(row.iter().all(|pixel| *pixel == expected), "row {y}, first pixel {:?}", row[0]);
+                }
+                buffer.Unmap(0, Some(&D3D12_RANGE::default()));
+                println!("HUD checked {size:?} RGBA {expected:?}");
+            }
             println!("frame {n}, UI {has_ui}, callbacks {}", GENERATED[index].load(Relaxed) - baseline);
         }
         assert!(proxy.disable());
@@ -2466,6 +2501,9 @@ fn proxy_dispatches_synthetic_frames_with_and_without_ui() {
         chain.ResizeBuffers(3, 960, 540, format, DXGI_SWAP_CHAIN_FLAG(0)).unwrap();
         let resized = chain.GetDesc1().unwrap();
         assert_eq!((resized.Width, resized.Height), (960, 540));
+        let next = presenting.proxy_ui_for([960, 540], format).unwrap();
+        assert_eq!((next.GetDesc().Width, next.GetDesc().Height), (960, 540));
+        drop(presenting);
         drop(proxy);
         drop(chain);
         DestroyWindow(hwnd).unwrap();
