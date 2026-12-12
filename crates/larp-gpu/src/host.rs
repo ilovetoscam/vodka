@@ -2272,6 +2272,8 @@ fn create(usage: HostUse) -> windows::core::Result<Host> {
                 coherent_views = larp_shader::emit::coherent_views_enabled(),
                 no_live_quads = larp_shader::emit::no_live_quads(),
                 kills_go_on = larp_shader::emit::kills_go_on_key().as_deref().unwrap_or("off"),
+                strict_fp = larp_shader::emit::amd_strict_fp(),
+                shader_opt = larp_shader::emit::shader_opt(),
                 "host device: AMD card, its workarounds are on"
             );
         }

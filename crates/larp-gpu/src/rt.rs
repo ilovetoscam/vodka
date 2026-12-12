@@ -3035,8 +3035,109 @@ fn fast_trace_flags(top: bool, flags: u32) -> u32 {
     }
 }
 
+// update_compatible ignores ALLOW_COMPACTION. For an accepted refit,
+// inherit the actual build's bit even if the request changed it.
+fn refit_flags(request: u32, built: u32, nvidia: bool) -> u32 {
+    let keep = if nvidia { 0 } else { built & ALLOW_COMPACTION };
+    (request & !ALLOW_COMPACTION) | keep
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a physical Radeon with DXR"]
+fn radeon_refit_and_compact_triangle() {
+    let h = host().unwrap();
+    assert!(larp_shader::emit::host_is_amd());
+    let device: ID3D12Device5 = h.device.cast().unwrap();
+    let list = h.new_list().unwrap();
+    let cmd: ID3D12GraphicsCommandList4 = list.list.cast().unwrap();
+    let vertices = [[0.0f32, 0., 0.], [1., 0., 0.], [0., 1., 0.]];
+    let len = std::mem::size_of_val(&vertices);
+    let (vb, mapped) = h.upload_buffer(crate::hostmem::Pool::RayTracing, len as u64).unwrap();
+    let post = post_build(2).unwrap();
+    // SAFETY: the uploaded triangle, scratch, BLAS buffers and mapped
+    // post-build storage stay live through the direct queue fence.
+    unsafe {
+        std::ptr::copy_nonoverlapping(vertices.as_ptr().cast::<u8>(), mapped, len);
+        let geometry = [D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                    VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                    VertexCount: 3,
+                    VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                        StartAddress: vb.GetGPUVirtualAddress(),
+                        StrideInBytes: 12,
+                    },
+                    ..Default::default()
+                },
+            },
+        }];
+        let update = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+        let built = update | ALLOW_COMPACTION;
+        let inputs = host_inputs(false, built, 1, &geometry, 0);
+        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+        device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info);
+        let size = info.ResultDataMaxSizeInBytes;
+        assert!(size > 0);
+        let state = D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
+        let src = buffer(size, state, "test original BLAS").unwrap();
+        let dst = buffer(size, state, "test compact BLAS").unwrap();
+        let scratch = buffer(
+            info.ScratchDataSizeInBytes.max(info.UpdateScratchDataSizeInBytes),
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            "test BLAS scratch",
+        ).unwrap();
+        let mut desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+            DestAccelerationStructureData: src.GetGPUVirtualAddress(),
+            Inputs: inputs,
+            SourceAccelerationStructureData: 0,
+            ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
+        };
+        let report = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+            DestBuffer: post.resource.GetGPUVirtualAddress(),
+            InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+        };
+        cmd.BuildRaytracingAccelerationStructure(&desc, Some(&[report]));
+        cmd.ResourceBarrier(&[uav_barrier()]);
+        let flags = refit_flags(update | 0x20, built, false);
+        desc.Inputs = host_inputs(false, flags, 1, &geometry, 0);
+        desc.SourceAccelerationStructureData = src.GetGPUVirtualAddress();
+        cmd.BuildRaytracingAccelerationStructure(&desc, None);
+        cmd.ResourceBarrier(&[uav_barrier()]);
+        cmd.CopyRaytracingAccelerationStructure(
+            dst.GetGPUVirtualAddress(),
+            src.GetGPUVirtualAddress(),
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT,
+        );
+        cmd.ResourceBarrier(&[uav_barrier()]);
+        cmd.EmitRaytracingAccelerationStructurePostbuildInfo(
+            &D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                DestBuffer: report.DestBuffer + 8,
+                InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_CURRENT_SIZE,
+            },
+            &[dst.GetGPUVirtualAddress()],
+        );
+        cmd.ResourceBarrier(&[uav_barrier()]);
+        list.close();
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        h.run_own(&list.list, &fence, 1).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while fence.GetCompletedValue() == 0 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(fence.GetCompletedValue(), 1);
+        let [compact, current] = post.data.cast::<[u64; 2]>().read_unaligned();
+        eprintln!("BLAS max {size}, build compact {compact}, refitted copy {current}, flags {flags:#x}");
+        assert!(compact > 0 && compact <= size);
+        assert!(current > 0 && current <= compact);
+    }
+}
+
 /// Whether a structure stays eligible for `COMPACT` copies after a build or in-place update.
-/// An in-place update's D3D12 call has `ALLOW_COMPACTION` stripped (no post-build query on an
+/// On NVIDIA an in-place update's D3D12 call has `ALLOW_COMPACTION` stripped (no post-build query on an
 /// update, avoiding NVIDIA hangs), but the structure keeps the compactability and compacted
 /// size record of the full build it stands on: else the title's later compaction copy is
 /// refused as unflagged and, made as a full-size copy, larger than its range (#66).
@@ -3060,6 +3161,16 @@ fn compaction_buffer<T>(
 #[cfg(test)]
 mod compaction_tests {
     use super::{ALLOW_COMPACTION, compactable_after_build, compaction_buffer};
+
+    #[test]
+    fn refits_use_the_original_compaction_bit_except_on_nvidia() {
+        for requested in [0x25, 0x25 | ALLOW_COMPACTION] {
+            for built in [0x05, 0x05 | ALLOW_COMPACTION] {
+                assert_eq!(super::refit_flags(requested, built, false), built | 0x20);
+                assert_eq!(super::refit_flags(requested, built, true), 0x25);
+            }
+        }
+    }
 
     #[test]
     fn refits_skip_compaction_storage_and_full_builds_share_it() {
@@ -3711,17 +3822,22 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 flags &= !0x20;
             }
             let updating = flags & 0x20 != 0;
-            if updating {
+            if updating && let Some(previous) = mapped.as_ref() {
                 // In-place AS updates must not re-flag ALLOW_COMPACTION or emit post-build
                 // compacted-size queries on NVIDIA, avoiding Xid 109 / CardWait hangs on
-                // updated/compacted BLASes.
-                flags &= !ALLOW_COMPACTION;
+                // updated/compacted BLASes. Elsewhere an update keeps the flags of the build it
+                // updates, as D3D12 requires: on AMD (RX 7800 XT), dropping ALLOW_COMPACTION
+                // caused compacting copies of updated structures to be rejected as oversized
+                // and rays missed those structures (iceboerg00/larp-amd 5414ec2).
+                flags = refit_flags(flags, previous.6, larp_shader::emit::host_nvidia());
             }
             let instance_descs = instances.map_or(0, |t| t.0);
             let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
             let info = job.info;
             // Keep the driver allocation outside the structure map's write lock.
-            let post_for_job = compaction_buffer(&post, flags, || post_build(max_slots));
+            // Only a full build can emit a compacted size post-build query.
+            let post_flags = if updating { flags & !ALLOW_COMPACTION } else { flags };
+            let post_for_job = compaction_buffer(&post, post_flags, || post_build(max_slots));
             // (buffer, address, the structure's range of a slab) it is built into. One the
             // title allocated: at its destination, in its block ([`placed`]), the console's
             // structure the same bytes; an update is in place there. A rehydrate's (a prebuilt

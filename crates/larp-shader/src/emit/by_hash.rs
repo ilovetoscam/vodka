@@ -394,8 +394,10 @@ fn lowering_of(h: u64) -> Lowering {
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
-        // Off by default (LARP_CLASSIFIER_UINT=1 turns it back on): with it on the
-        // tiled shadows broke on the RTX 5060 (the scene lost most of its shadows).
+        // On for AMD hosts, off for others (LARP_CLASSIFIER_UINT=1 / =0 decides): with it
+        // on the tiled shadows broke on the RTX 5060 (the scene lost most of its shadows),
+        // while AMD builds need it on to render shaded areas and tiles cleanly
+        // (larpcity/larp AMD build, iceboerg00/larp-amd 526e909, MiniXS).
         uint_buffer: (classifier_uint()
             && matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272))
             .then_some((4, 480)),
@@ -403,11 +405,30 @@ fn lowering_of(h: u64) -> Lowering {
 }
 
 /// Whether the classifiers' packed tile flags are typed R32_UINT
-/// (`LARP_CLASSIFIER_UINT`): off unless asked, see [`lowering_of`].
+/// (`LARP_CLASSIFIER_UINT`, `1` on, `0` off): unset, on for an AMD host (read at each
+/// call, after the host device says its vendor), see [`lowering_of`].
 fn classifier_uint() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_CLASSIFIER_UINT").is_some())
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        std::env::var("LARP_CLASSIFIER_UINT").ok().map(|v| !matches!(v.trim(), "0" | "off"))
+    });
+    asked.unwrap_or_else(super::host_is_amd)
 }
+
+#[test]
+fn radeon_classifier_slot_is_specific_to_three_hashes() {
+    let asked = std::env::var("LARP_CLASSIFIER_UINT").ok();
+    for amd in [true, false] {
+        super::lower::TEST_HOST_AMD.set(Some(amd));
+        let on = asked.as_deref().map_or(amd, |s| !matches!(s.trim(), "0" | "off"));
+        for h in [0x9991e29feaa26e3e, 0x67353810417f6c19, 0x4e9b58cc637d9272] {
+            assert_eq!(lowering_of(h).uint_buffer, on.then_some((4, 480)));
+            assert_eq!(lowering_of(h ^ 1).uint_buffer, None);
+        }
+    }
+    super::lower::TEST_HOST_AMD.set(None);
+}
+
 
 thread_local! {
     /// The lowering details of the program being emitted on this thread ([`enter_lowering`]).
