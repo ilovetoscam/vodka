@@ -6105,21 +6105,7 @@ impl State {
                 return None;
             }
             let &Root::Table(table) = self.roots_ref(true).get(usize::from(u.slot))? else { return None };
-            let view = crate::descriptor::view(table.checked_add(u64::from(u.table_offset_dwords) * 4)?)?;
-            let (resource, desc) = match (producer, view) {
-                (true, View::Unordered(r, 0, d)) | (false, View::Shader(r, d)) => (r, d),
-                _ => return None,
-            };
-            let held = crate::resource::held_texture(resource)?;
-            let copy = crate::resource::host_copy_made(held.get())?;
-            // A typeless reinterpretation or packed integer view is not radiance.
-            if let Some(words) = desc {
-                // SAFETY: the live host copy owns the D3D12 resource.
-                let format = unsafe { copy.texture.GetDesc() }.Format.0 as u32;
-                if crate::resource::pc_format(words[0]) != format {
-                    return None;
-                }
-            }
+            let copy = crate::rr::reflection::table_texture(table, u.table_offset_dwords, producer)?;
             Some((u.slot, u.table_offset_dwords, copy))
         });
         if producer {

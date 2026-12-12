@@ -202,6 +202,29 @@ void main() {
 }
 "#;
 
+pub(crate) fn table_texture(table: u64, word: u32, producer: bool) -> Option<Arc<HostTexture>> {
+    use crate::descriptor::View;
+    if table == 0 {
+        return None;
+    }
+    let view = crate::descriptor::view(table.checked_add(u64::from(word) * 4)?)?;
+    let (resource, desc) = match (producer, view) {
+        (true, View::Unordered(r, 0, d)) | (false, View::Shader(r, d)) => (r, d),
+        _ => return None,
+    };
+    let held = crate::resource::held_texture(resource)?;
+    let copy = crate::resource::host_copy_made(held.get())?;
+    // A typeless reinterpretation or packed integer view is not radiance.
+    if let Some(words) = desc {
+        // SAFETY: the live host copy owns the D3D12 resource.
+        let format = unsafe { copy.texture.GetDesc() }.Format.0 as u32;
+        if crate::resource::pc_format(words[0]) != format {
+            return None;
+        }
+    }
+    Some(copy)
+}
+
 pub(crate) struct Pair {
     gate: Option<Gate>,
     color: Weak<HostTexture>,
@@ -521,40 +544,34 @@ mod tests {
         let layout = barriers::state_layout(D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE.0 as u32);
         // SAFETY: all resources remain live through the direct queue fence.
         unsafe {
-            let make = |fmt| {
-                let mut tex = None;
-                let desc = D3D12_RESOURCE_DESC {
-                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                    Width: 17,
-                    Height: 9,
-                    DepthOrArraySize: 1,
-                    MipLevels: 1,
-                    Format: fmt,
-                    SampleDesc: DXGI_SAMPLE_DESC {
-                        Count: 1,
-                        Quality: 0,
-                    },
-                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
-                        | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-                    ..Default::default()
-                };
-                device
-                    .CreateCommittedResource(
-                        &D3D12_HEAP_PROPERTIES {
-                            Type: D3D12_HEAP_TYPE_DEFAULT,
-                            ..Default::default()
-                        },
-                        D3D12_HEAP_FLAG_NONE,
-                        &desc,
-                        D3D12_RESOURCE_STATE_RENDER_TARGET,
-                        None,
-                        &mut tex,
-                    )
-                    .unwrap();
-                Arc::new(HostTexture::for_reflection_test(tex.unwrap(), layout))
-            };
-            let color = make(COLOR);
-            let hit = make(HIT);
+            let color_owner = crate::resource::reflection_fixture(COLOR.0 as u32, layout);
+            let hit_owner = crate::resource::reflection_fixture(HIT.0 as u32, layout);
+            let mut table = [0u64; 40];
+            let base = table.as_mut_ptr() as u64;
+            let null = std::ptr::null_mut();
+            let default = std::ptr::null();
+            crate::descriptor::create_uav(null, color_owner.get(), null, default, base + 48 * 4);
+            crate::descriptor::create_uav(null, hit_owner.get(), null, default, base + 56 * 4);
+            crate::descriptor::create_srv(null, color_owner.get(), default, base);
+            crate::descriptor::create_srv(null, hit_owner.get(), default, base + 8 * 4);
+            assert!(table_texture(0, 56, true).is_none());
+            assert!(table_texture(u64::MAX - 3, 56, true).is_none());
+            assert!(table_texture(base, 48, false).is_none());
+            assert!(table_texture(base, 0, true).is_none());
+            let color = crate::resource::host_side(color_owner.get()).unwrap().0;
+            let hit = crate::resource::host_side(hit_owner.get()).unwrap().0;
+            let mut cast = [0u32; 10];
+            cast[0] = DXGI_FORMAT_R32_UINT.0 as u32;
+            cast[1] = D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32;
+            crate::descriptor::create_srv(null, color_owner.get(), &cast, base + 16 * 4);
+            assert!(table_texture(base, 16, false).is_none());
+            list.list.ResourceBarrier(&[&color, &hit].map(|tex| {
+                crate::host::transition(
+                    &tex.texture,
+                    D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                )
+            }));
             let c = host.rtv(0, Some(&color.texture), None);
             let h = host.rtv(1, Some(&hit.texture), None);
             let rect = |x| RECT {
@@ -585,7 +602,9 @@ mod tests {
             let pair = || {
                 Pair::select(
                     size,
-                    [(1, 48, color.clone()), (1, 56, hit.clone())].into_iter(),
+                    [48, 56]
+                        .into_iter()
+                        .map(|word| (1, word, table_texture(base, word, true).unwrap())),
                 )
                 .unwrap()
             };
@@ -603,7 +622,12 @@ mod tests {
             );
             crate::draw::State::check_dropped_reflections(&list, pair);
             assert!(!pair().resolve(&list, [color.clone()].into_iter()));
-            let wrong_hit = make(HIT);
+            let other = crate::resource::reflection_fixture(HIT.0 as u32, layout);
+            let wrong_hit = crate::resource::host_side(other.get()).unwrap().0;
+            crate::descriptor::create_srv(null, other.get(), default, base + 24 * 4);
+            assert!(table_texture(base, 24, false).is_some());
+            drop(other);
+            assert!(table_texture(base, 24, false).is_none());
             assert!(!pair().resolve(&list, [color.clone(), wrong_hit].into_iter()));
             let a = scratch(device, size).unwrap();
             let b = scratch(device, size).unwrap();
@@ -687,7 +711,14 @@ mod tests {
                 Some(Role::Resolve)
             );
             let pending = pending.snapshot(&list, resolve_work.args(), true).unwrap();
-            assert!(pending.resolve(&list, [color.clone(), hit.clone()].into_iter()));
+            assert!(
+                pending.resolve(
+                    &list,
+                    [0, 8]
+                        .into_iter()
+                        .map(|word| table_texture(base, word, false).unwrap())
+                )
+            );
             if let Some((b, at)) = &split {
                 for part in 0..crate::indirect::SPLIT {
                     run(
