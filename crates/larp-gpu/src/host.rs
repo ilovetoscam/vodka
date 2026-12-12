@@ -10504,6 +10504,14 @@ impl Host {
         self.ordered[queue].fetch_max(other, Ordering::AcqRel).max(other)
     }
 
+    // Both dependencies use the same fence. The earlier wait adds no ordering.
+    fn list_wait(shared: u64, untold: Option<(u64, [u32; 2])>) -> (u64, usize) {
+        match untold {
+            Some((latest, _)) if latest > shared => (latest, crate::queues::WHY_UNTOLD),
+            _ => (shared, crate::queues::WHY_SHARED),
+        }
+    }
+
     /// Before a graphics queue submission's lists (what they touch `g`) go
     /// to the card: behind each compute flight in the air they share
     /// something with ([`meet`]), behind every compute flight if the
@@ -10519,9 +10527,9 @@ impl Host {
         else {
             return;
         };
-        self.order(GRAPHICS, shared, crate::queues::WHY_SHARED);
-        if let Some((latest, found)) = untold {
-            let waited = self.order(GRAPHICS, latest, crate::queues::WHY_UNTOLD);
+        let (value, why) = Self::list_wait(shared, untold);
+        let waited = self.order(GRAPHICS, value, why) && why == crate::queues::WHY_UNTOLD;
+        if let Some((_, found)) = untold {
             crate::queues::untold_textures(GRAPHICS, found, waited);
         }
     }
@@ -10560,9 +10568,9 @@ impl Host {
         raise(self.sends_at.load(Ordering::Acquire), crate::queues::WHY_SEND);
         let mut found = [0; 2];
         if let Some((shared, untold)) = self.flights(GRAPHICS, floor, |flights, waited| across(COMPUTE, c, flights, waited, floor)) {
-            raise(shared, crate::queues::WHY_SHARED);
-            if let Some((latest, textures)) = untold {
-                raise(latest, crate::queues::WHY_UNTOLD);
+            let (value, why) = Self::list_wait(shared, untold);
+            raise(value, why);
+            if let Some((_, textures)) = untold {
                 found = textures;
             }
         }
@@ -18001,6 +18009,24 @@ mod lazy_touch_and_submit_tests {
                 mark_fields(&dirty, a | b);
                 // HostList::clear takes this mask after the last flight lands.
                 assert_eq!(dirty.swap(0, Ordering::Relaxed), DIRTY_SCRATCH | a | b);
+            }
+        }
+    }
+
+    #[test]
+    fn list_wait_covers_both_dependencies_and_prefers_shared_on_ties() {
+        use crate::queues::{WHY_SHARED, WHY_UNTOLD};
+        for shared in [0, 1, 7, u64::MAX] {
+            for latest in [0, 1, 7, u64::MAX] {
+                let untold = (latest != 0).then_some((latest, [1, 0]));
+                let (value, why) = Host::list_wait(shared, untold);
+                assert_eq!(value, shared.max(latest));
+                let expected = if value == shared {
+                    WHY_SHARED
+                } else {
+                    WHY_UNTOLD
+                };
+                assert_eq!(why, expected);
             }
         }
     }

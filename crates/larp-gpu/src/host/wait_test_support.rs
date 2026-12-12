@@ -179,3 +179,42 @@ fn radeon_alias_pool_maps_reserved_targets_and_signals() {
         println!("two reserved targets mapped to {count} shared tiles ({bytes} bytes)");
     }
 }
+
+
+#[test]
+#[ignore = "requires a physical Radeon with separate D3D12 compute and graphics queues"]
+fn radeon_waits_for_the_later_compute_dependency() {
+    use crate::queues::{COMPUTE, GRAPHICS, WHY_SHARED, WHY_UNTOLD};
+    let host = host().unwrap();
+    assert!(host.is_amd());
+    assert_eq!(crate::queues::for_kind(D3D12_COMMAND_LIST_TYPE_COMPUTE.0 as u32), COMPUTE);
+    let mut submitted = host.submitted.lock().unwrap();
+    let done: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    for step in 1..=4 {
+        let start = QueueGate::new(host, COMPUTE, Duration::from_secs(5));
+        let first = host.signal(&mut submitted, COMPUTE).unwrap();
+        let hold = QueueGate::new(host, COMPUTE, Duration::from_secs(5));
+        let last = host.signal(&mut submitted, COMPUTE).unwrap();
+        let (shared, other, reason) = match step {
+            1 => (first, Some((last, [1, 0])), WHY_UNTOLD),
+            2 => (last, Some((first, [0, 1])), WHY_SHARED),
+            3 => (last, Some((last, [1, 1])), WHY_SHARED),
+            _ => (last, None, WHY_SHARED),
+        };
+        let (target, why) = Host::list_wait(shared, other);
+        assert_eq!((target, why), (last, reason));
+        assert!(host.order(GRAPHICS, target, why));
+        assert!(!host.order(GRAPHICS, first, WHY_SHARED));
+        // SAFETY: this marker is queued behind the production graphics wait.
+        unsafe { host.queues[GRAPHICS].Signal(&done, step) }.unwrap();
+        drop(start);
+        wait_for_marker(&host.fences[COMPUTE], first);
+        assert_eq!(queue_state(host, COMPUTE).completed, first);
+        assert_eq!(unsafe { done.GetCompletedValue() }, step - 1);
+        assert!(hold.is_closed());
+        drop(hold);
+        wait_for_marker(&done, step);
+        assert_eq!(queue_state(host, COMPUTE).completed, last);
+        println!("compute {first}/{last}, graphics marker {step} released after {target}");
+    }
+}
