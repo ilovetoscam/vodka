@@ -5067,6 +5067,9 @@ impl State {
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
         let _event = const { crate::pix::Event::new("dispatch") }.begin(&list.list);
+        // Consume before any early return. A skipped dispatch cannot carry
+        // a spatial output over to a later, unrelated resolve.
+        let prior = self.reflection.take();
         self.rect_indirect_cache = None;
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -5107,12 +5110,13 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        if !self.reflection_dispatch(list, p) {
+        let asked = [x, y, z];
+        let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
+        self.observe_rr_dispatch(p);
+        if !self.reflection_dispatch(list, p, [x, y, z], prior) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        let asked = [x, y, z];
-        let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
         #[cfg(feature = "diagnostics")]
         if threads {
             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
@@ -6056,26 +6060,41 @@ impl State {
         }
     }
 
-    fn reflection_dispatch(&mut self, list: &HostList, p: &HostPipeline) -> bool {
-        self.observe_rr_dispatch(p);
+    #[cfg(test)]
+    pub(crate) fn check_dropped_reflections(
+        list: &HostList,
+        pair: impl Fn() -> crate::rr::reflection::Pair,
+    ) {
+        // No pipeline installed. Both paths must invalidate pending outputs
+        // before any skipped/missing pipeline returns to the caller.
+        let mut state = Self::default();
+        state.reflection = Some(Box::new((list.id(), pair())));
+        state.dispatch(list, 1, 1, 1, false);
+        assert!(state.reflection.is_none());
+        state.reflection = Some(Box::new((list.id(), pair())));
+        assert!(!state.execute_indirect(list, (2, 12, 1), 0, None));
+        assert!(state.reflection.is_none());
+    }
+
+    fn reflection_dispatch(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        groups: [u32; 3],
+        prior: Option<Box<(u64, crate::rr::reflection::Pair)>>,
+    ) -> bool {
         if !crate::rr::reflection::enabled() || list.compute {
             return true;
         }
         let Some(stage) = p.stages.first() else { return true };
-        let producer = match stage.shader.hash.as_str() {
-            "63381c3250b287fa" => true,
-            "71883e40620a567a" => false,
-            "ff6fdf23ce0b9048" => {
-                // The second filter's hit-distance binding is not verified.
-                self.reflection = None;
-                return true;
-            }
-            _ => return true,
-        };
-        let prior = self.reflection.take().map(|b| *b);
-        if !producer && !matches!(prior, Some((id, _)) if id == list.id()) {
+        let Some(role) = crate::rr::reflection::role(
+            stage.shader.hash.as_str(),
+            groups,
+            prior.as_ref().is_some_and(|pair| pair.0 == list.id()),
+        ) else {
             return true;
-        }
+        };
+        let producer = matches!(role, crate::rr::reflection::Role::Spatial);
         let kind = if producer { ResourceType::Uav } else { ResourceType::Srv };
         let translated = stage.translated();
         if translated.replaced {
@@ -6105,7 +6124,7 @@ impl State {
         });
         if producer {
             self.reflection = crate::rr::reflection::Pair::from_outputs(resources).map(|pair| Box::new((list.id(), pair)));
-        } else if let Some((_, pair)) = prior && pair.resolve(list, resources.map(|(_, _, tex)| tex)) {
+        } else if let Some((_, pair)) = prior.map(|b| *b) && pair.resolve(list, resources.map(|(_, _, tex)| tex)) {
             self.after_foreign(list);
             return self.bind(list, p, true);
         }
@@ -8013,6 +8032,9 @@ impl State {
         count: Option<u64>,
     ) -> bool {
         let _event = const { crate::pix::Event::new("execute_indirect") }.begin(&list.list);
+        // ExecuteIndirect may run zero commands or dispatch zero groups.
+        // Never infer an executed spatial/temporal pass from its CPU limit.
+        self.reflection = None;
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
@@ -8224,9 +8246,8 @@ impl State {
             why("prepare failed");
             return false;
         }
-        if exec_kind == DISPATCH && !self.reflection_dispatch(list, p) {
-            why("rebind after reflection filter failed");
-            return false;
+        if exec_kind == DISPATCH {
+            self.observe_rr_dispatch(p);
         }
         // Any dispatch/mesh or storing draw could modify indirect buffers read later.
         if matches!(kind, DISPATCH | MESH) || p.stages.iter().any(|s| s.translated().stores) {

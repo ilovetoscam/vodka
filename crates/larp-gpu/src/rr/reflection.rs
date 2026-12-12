@@ -28,6 +28,25 @@ fn eligible(d: &D3D12_RESOURCE_DESC, size: [u32; 2], format: DXGI_FORMAT) -> boo
         && !d.Flags.contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Role {
+    Spatial,
+    Resolve,
+}
+
+// Only adjacent non-empty direct dispatches can form a pair. The other
+// spatial variant has no verified hit-distance binding.
+pub(crate) fn role(hash: &str, groups: [u32; 3], same_list: bool) -> Option<Role> {
+    if groups.contains(&0) {
+        return None;
+    }
+    match hash {
+        "63381c3250b287fa" => Some(Role::Spatial),
+        "71883e40620a567a" if same_list => Some(Role::Resolve),
+        _ => None,
+    }
+}
+
 pub(crate) struct Pair {
     color: Weak<HostTexture>,
     hit: Weak<HostTexture>,
@@ -232,6 +251,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_nonempty_spatial_and_same_list_resolve_qualify() {
+        let spatial = "63381c3250b287fa";
+        let resolve = "71883e40620a567a";
+        for groups in [[0, 1, 1], [1, 0, 1], [1, 1, 0]] {
+            assert_eq!(role(spatial, groups, false), None);
+            assert_eq!(role(resolve, groups, true), None);
+        }
+        let groups = [30, 17, 1];
+        assert_eq!(role(spatial, groups, false), Some(Role::Spatial));
+        assert_eq!(role(resolve, groups, true), Some(Role::Resolve));
+        assert_eq!(role(resolve, groups, false), None);
+        assert_eq!(role("ff6fdf23ce0b9048", groups, true), None);
+        assert_eq!(role("other", groups, true), None);
+    }
+
+    #[test]
     fn rejects_wrong_size_format_and_multisampling() {
         let mut d = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -346,6 +381,7 @@ mod tests {
                 )
                 .is_none()
             );
+            crate::draw::State::check_dropped_reflections(&list, pair);
             assert!(!pair().resolve(&list, [color.clone()].into_iter()));
             let wrong_hit = make(HIT);
             assert!(!pair().resolve(&list, [color.clone(), wrong_hit].into_iter()));
