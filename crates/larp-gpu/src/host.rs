@@ -15570,7 +15570,8 @@ impl Host {
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         let xefg = crate::xefg::presents();
         let dlssfg_t0 = std::time::Instant::now();
-        let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now, p.fsr_proxy.as_mut());
+        let mut source_marked = false;
+        let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now, p.fsr_proxy.as_mut(), &mut source_marked);
         if !dlssfg_presented && let Some(proxy) = &mut p.fsr_proxy && !proxy.disable() {
             return None;
         }
@@ -15727,6 +15728,12 @@ impl Host {
                     crate::xefg::before_present();
                 }
                 let (sync_interval, flags) = present_params();
+                if !xefg && crate::dlssfg::running() == Some(crate::dlssfg::Generator::Fsr) {
+                    if !source_marked {
+                        crate::antilag::end_rendering(&p.swap_chain, false);
+                    }
+                    crate::antilag::before_flip(false);
+                }
                 let present_t0 = std::time::Instant::now();
                 presented(p.swap_chain.Present(sync_interval, flags));
                 note_hitch_us(HITCH_PRESENT, present_t0.elapsed().as_micros() as u64);

@@ -1211,6 +1211,9 @@ impl Presenting {
         } else {
             crate::host::present_params()
         };
+        if proxy.is_none() {
+            crate::antilag::before_flip(matches!(shown, Shown::Generated(_)));
+        }
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
         let result = unsafe { self.swap_chain.Present(sync_interval, flags) };
         crate::host::presented(result);
@@ -1434,6 +1437,7 @@ pub(crate) fn present(
     format: DXGI_FORMAT,
     plain: bool,
     mut proxy: Option<&mut crate::fsrfg::Proxy>,
+    source_marked: &mut bool,
 ) -> bool {
     if crate::xefg::presents() {
         // Intel's swap chain generates (`crate::xefg`): one generator at a time.
@@ -1667,6 +1671,7 @@ pub(crate) fn present(
         if let Some(active) = proxy && !active.disable() {
             return false;
         }
+        crate::antilag::end_rendering(&p.swap_chain, false);
         // The title's picture is in ours: shown from there, once.
         p.anew = true;
         p.earlier = None;
@@ -1677,6 +1682,9 @@ pub(crate) fn present(
     p.anew = false;
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
+    // A failed proxy Present may fall back to the host on this same frame.
+    crate::antilag::end_rendering(&p.swap_chain, proxy.is_some());
+    *source_marked = true;
     if proxy.is_some() {
         // AMD schedules the interpolated picture. Do not wake the manual pacer.
         if !p.show_frame(host, Shown::Kept, proxy) {
