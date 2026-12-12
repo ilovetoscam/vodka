@@ -705,6 +705,17 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     pending_input(title_list, Some(inputs));
 }
 
+/// Replace inputs from an earlier dispatch on this list. Clear the
+/// submitted slot only if the list itself actually reaches submission.
+pub(crate) fn missed_upscale(title_list: This) {
+    if generated_each() != 0 || crate::xefg::presents() || crate::framewarp::wants_inputs() {
+        pending_input(title_list, None);
+    }
+    if crate::framewarp::active() {
+        crate::framewarp::publish_view(None, crate::framewarp::snapshot_consumed());
+    }
+}
+
 fn pending_input(title_list: This, inputs: Option<Inputs>) {
     // (The list the submission will name: with calls written down, not the
     // title's, `crate::list::thin`.)
