@@ -112,6 +112,24 @@ fn native_aa_recovers_from_a_missed_dispatch() {
             let motion = make(DXGI_FORMAT_R16G16_FLOAT, false);
             let out = make(DXGI_FORMAT_R8G8B8A8_UNORM, true);
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            // These raw D3D12 textures bypass HostTexture::drop. Never feed their
+            // recyclable COM addresses to the host's persistent RTV cache.
+            let heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    NumDescriptors: 3,
+                    ..Default::default()
+                })
+                .unwrap();
+            let step =
+                device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
+            let base = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            let rtv = |slot: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: base + slot * step,
+            };
+            for (slot, tex) in [&color, &depth, &motion].into_iter().enumerate() {
+                device.CreateRenderTargetView(tex, None, rtv(slot));
+            }
             let mut frames = Vec::new();
             for n in 0..4u64 {
                 if n == 2 && gap {
@@ -131,7 +149,7 @@ fn native_aa_recovers_from_a_missed_dispatch() {
                     (1, &depth, [0.5; 4]),
                     (2, &motion, [0.0; 4]),
                 ] {
-                    list.ClearRenderTargetView(host.rtv(slot, Some(tex), None), &value, None);
+                    list.ClearRenderTargetView(rtv(slot), &value, None);
                     if slot == 0 {
                         // A one-pixel edge change across the missing frame, no motion vectors.
                         let rect = RECT {
@@ -140,11 +158,7 @@ fn native_aa_recovers_from_a_missed_dispatch() {
                             right: if n < 2 { 160 } else { 161 },
                             bottom: 192,
                         };
-                        list.ClearRenderTargetView(
-                            host.rtv(slot, Some(tex), None),
-                            &red,
-                            Some(&[rect]),
-                        );
+                        list.ClearRenderTargetView(rtv(slot), &red, Some(&[rect]));
                     }
                     list.ResourceBarrier(&[transition(tex, rt, read)]);
                 }
