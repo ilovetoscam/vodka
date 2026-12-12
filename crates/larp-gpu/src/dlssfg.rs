@@ -585,7 +585,7 @@ fn describe(texture: &ID3D12Resource) -> (D3D12_RESOURCE_DESC, (u64, u32, i32)) 
 }
 
 /// A texture of ours like `desc`, in `state`.
-fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> Option<ID3D12Resource> {
+pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> Option<ID3D12Resource> {
     let host = crate::host::host()?;
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
     let mut made: Option<ID3D12Resource> = None;
@@ -995,6 +995,8 @@ struct Presenting {
     /// The time between the title's last two presents.
     step: Duration,
     failures: u32,
+    /// The player's car's marks for FSR frame generation ([`crate::fgcar`]).
+    car: Option<crate::fgcar::mask::Mask>,
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -1040,13 +1042,14 @@ impl Presenting {
             anew: true,
             step: Duration::from_micros(33_333),
             failures: 0,
+            car: None,
         })
     }
 
     fn reap(&mut self) -> u64 {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
-        self.retiring.retain(|(value, _)| *value > finished);
+        release_finished(&mut self.retiring, finished);
         finished
     }
 
@@ -1299,6 +1302,52 @@ impl Presenting {
         }
         Some(made)
     }
+}
+
+/// Lets go of what lists of ours named once our fence has passed them
+/// (`finished`: its completed value).
+pub(crate) fn release_finished(retiring: &mut Vec<(u64, Box<dyn std::any::Any + Send>)>, finished: u64) {
+    retiring.retain(|(value, _)| *value > finished);
+}
+
+/// Records the car's marks into `list` ([`crate::fgcar`]) and returns the
+/// distortion field. A mask of another render size moves to `old`, to be kept
+/// until the list has run.
+fn car_field<'a>(
+    car: &'a mut Option<crate::fgcar::mask::Mask>,
+    old: &mut Option<crate::fgcar::mask::Mask>,
+    table: &mut Option<crate::fgcar::mask::Table>,
+    list: &ID3D12GraphicsCommandList,
+    inputs: &Inputs,
+    reset: bool,
+    shadow: bool,
+) -> Option<&'a ID3D12Resource> {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    let said = |why: &String| {
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!("FSR frame generation car fix: no car mask ({why})");
+        }
+    };
+    if car.as_ref().is_some_and(|c| c.size() != inputs.render) {
+        *old = car.take();
+    }
+    if car.is_none() {
+        *car = crate::fgcar::mask::Mask::new(inputs.render).inspect_err(said).ok();
+    }
+    let from = crate::fgcar::mask::Inputs {
+        depth: &inputs.copies.depth,
+        vectors: &inputs.copies.vectors,
+        render: inputs.render,
+        vectors_size: inputs.vectors_size,
+        vectors_scale: inputs.vectors_scale,
+        depth_inverted: inputs.depth_inverted,
+        reset,
+        shadow,
+        fov: inputs.fov,
+    };
+    let (field, held) = car.as_mut()?.record(list, &from).inspect_err(said).ok()?;
+    *table = Some(held);
+    Some(field)
 }
 
 /// Makes FSR's context for `made`.
@@ -1571,6 +1620,9 @@ pub(crate) fn present(
     let mut failure: Option<String> = None;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
+    let mut car = p.car.take();
+    let mut car_old = None;
+    let mut car_table = None;
     let ran = p.run(host, |list| {
         if feature.is_none() {
             made = Some(make_feature(wanted).map(Arc::new));
@@ -1610,6 +1662,13 @@ pub(crate) fn present(
                 if !to_write.is_empty() {
                     list.ResourceBarrier(&to_write);
                 }
+                let distortion = if feature.context.patched.disocclusion {
+                    // AMD's interpolation pass would misread the shadow's mark.
+                    let shadow = feature.context.patched.interpolation && crate::fgcar::shadow_on();
+                    car_field(&mut car, &mut car_old, &mut car_table, list, &inputs, reset, shadow)
+                } else {
+                    None
+                };
                 let [right, up, forward, position] = view.axes();
                 let frame = crate::fsrfg::Frame {
                     swap_chain,
@@ -1630,6 +1689,7 @@ pub(crate) fn present(
                     up,
                     right,
                     forward,
+                    distortion,
                 };
                 failure = match proxy.as_deref_mut() {
                     Some(active) => active.arm(&feature.context)
@@ -1648,8 +1708,9 @@ pub(crate) fn present(
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
     });
+    p.car = car;
     // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone())));
+    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), car_old, car_table)));
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {
@@ -2383,7 +2444,10 @@ fn proxy_dispatches_synthetic_frames_with_and_without_ui() {
     let base = make(format);
     let top = make(format);
     let context = Arc::new(Context::make(size, format, size, flags(false, false, false, format)).unwrap());
-    println!("FG provider {}", context.provider);
+    println!("FG provider {} {:?}", context.provider, context.patched);
+    let wanted = crate::fgcar::wanted();
+    assert_eq!(context.patched.disocclusion, wanted.car);
+    assert_eq!(context.patched.interpolation, wanted.any());
     let index = Generator::Fsr.index();
     let baseline = GENERATED[index].load(Relaxed);
     let errors = FAILED[index].load(Relaxed);
@@ -2406,6 +2470,22 @@ fn proxy_dispatches_synthetic_frames_with_and_without_ui() {
             RUNNING.store(index as u32 + 1, Relaxed);
             GENERATED_EACH.store(1, Relaxed);
         }
+        let mut mask = wanted.car.then(|| crate::fgcar::mask::Mask::new(size).unwrap());
+        let stencil = texture(&D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: size[0] as u64, Height: size[1], DepthOrArraySize: 1, MipLevels: 1,
+            Format: DXGI_FORMAT_R24G8_TYPELESS, SampleDesc: sample,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, ..Default::default()
+        }, D3D12_RESOURCE_STATE_DEPTH_WRITE).unwrap();
+        let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV, NumDescriptors: 1, ..Default::default()
+        }).unwrap();
+        let dsv = heap.GetCPUDescriptorHandleForHeapStart();
+        let view = D3D12_DEPTH_STENCIL_VIEW_DESC {
+            Format: DXGI_FORMAT_D24_UNORM_S8_UINT, ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+            ..Default::default()
+        };
+        device.CreateDepthStencilView(&stencil, Some(&view), dsv);
         let mut presenting = Presenting::new(host, &chain, (size, format)).unwrap();
         let ui = presenting.proxy_ui_for(size, format).unwrap();
         let first = chain.GetLastPresentCount().unwrap();
@@ -2431,8 +2511,31 @@ fn proxy_dispatches_synthetic_frames_with_and_without_ui() {
             list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
             list.ClearRenderTargetView(host.transient_rtv(&back), &[n as f32 * 0.1, 0.0, 0.25, 1.0], None);
             list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT)]);
+            let mut field_pixels = None;
+            let mut table = None;
+            let distortion = mask.as_mut().map(|mask| {
+                let write = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+                if n != 0 {
+                    list.ResourceBarrier(&[transition(&stencil, INPUT_REST, write)]);
+                }
+                list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 0.5, 0, None);
+                let rect = windows::Win32::Foundation::RECT { left: 570, top: 490, right: 710, bottom: 590 };
+                list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_STENCIL, 0.5, 0x42, Some(&[rect]));
+                list.ResourceBarrier(&[transition(&stencil, write, INPUT_REST)]);
+                let (field, held) = mask.record(&list, &crate::fgcar::mask::Inputs {
+                    depth: &stencil, vectors: &motion, render: size, vectors_size: size,
+                    vectors_scale: [1280.0, 720.0], depth_inverted: false, reset: n == 0,
+                    shadow: crate::fgcar::shadow_on(), fov: 1.0,
+                }).unwrap();
+                table = Some(held);
+                let copy = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                list.ResourceBarrier(&[transition(field, INPUT_REST, copy)]);
+                field_pixels = Some(crate::capture::read_back(device, &list, field).unwrap());
+                list.ResourceBarrier(&[transition(field, copy, INPUT_REST)]);
+                field
+            });
             let frame = Frame {
-                swap_chain: chain.as_raw(), depth: &depth, vectors: &motion, picture: &back, output: None,
+                distortion, swap_chain: chain.as_raw(), depth: &depth, vectors: &motion, picture: &back, output: None,
                 size, format, render: size, jitter: [0.0; 2], vectors_scale: [1280.0, 720.0],
                 planes: [0.1, 1000.0], fov: 1.0, frame_ms: 16.67, reset: n == 0,
                 position: [0.0; 3], right: [1.0, 0.0, 0.0], up: [0.0, 1.0, 0.0], forward: [0.0, 0.0, 1.0],
@@ -2474,6 +2577,21 @@ fn proxy_dispatches_synthetic_frames_with_and_without_ui() {
                 std::thread::sleep(Duration::from_millis(1));
             }
             assert_eq!(fence.GetCompletedValue(), n + 1);
+            drop(table);
+            if let Some((buffer, layout)) = field_pixels {
+                let mut ptr = std::ptr::null_mut();
+                buffer.Map(0, None, Some(&mut ptr)).unwrap();
+                let sample = |x: usize, y: usize| {
+                    let offset = layout.Offset as usize + y * layout.Footprint.RowPitch as usize + x * 4;
+                    *ptr.cast::<u8>().add(offset).cast::<[u16; 2]>()
+                };
+                let center = sample(640, 540);
+                let outside = sample(50, 50);
+                buffer.Unmap(0, Some(&D3D12_RANGE::default()));
+                println!("mask {n} center {center:?} outside {outside:?}");
+                assert!(center.iter().all(|&v| v > 0 && v < 0x3c00));
+                assert_eq!(outside, [0; 2]);
+            }
             if let Some((buffer, layout)) = pixels {
                 let mut ptr = std::ptr::null_mut();
                 buffer.Map(0, None, Some(&mut ptr)).unwrap();

@@ -1,0 +1,2 @@
+# FidelityFX sources are patched as CRLF (crates/larp-gpu/build.rs): byte for byte.
+patches/*.patch -text
