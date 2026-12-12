@@ -297,6 +297,18 @@ pub(crate) fn tick_start() {
 }
 
 #[cfg(test)]
+pub(crate) fn assert_proxy_active(swap: &IDXGISwapChain3) {
+    let api = frame_api().expect("anti-lag active for FSR");
+    let mut bytes = [0u8; 16];
+    let mut size = 16;
+    // SAFETY: the proxy forwards the query to the underlying swap chain.
+    unsafe { swap.GetPrivateData(&FFX_ANTI_LAG, &mut size, bytes.as_mut_ptr().cast()).unwrap() };
+    assert_eq!(size, 16);
+    assert_eq!(&bytes[..8], &(std::ptr::from_ref(api) as usize).to_ne_bytes());
+    assert_eq!(bytes[8], 1);
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

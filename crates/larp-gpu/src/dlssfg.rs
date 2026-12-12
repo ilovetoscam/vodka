@@ -2389,8 +2389,16 @@ fn proxy_dispatches_synthetic_frames_with_and_without_ui() {
         };
         let (chain, mut proxy) = Proxy::create(true, &factory, &queue, hwnd, &desc).expect("FidelityFX swap chain");
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        let pacing = std::env::var("LARP_ANTILAG2_FSR").as_deref() == Ok("1");
+        if pacing {
+            RUNNING.store(index as u32 + 1, Relaxed);
+            GENERATED_EACH.store(1, Relaxed);
+        }
         let first = chain.GetLastPresentCount().unwrap();
         for n in 0..6u64 {
+            if pacing {
+                crate::antilag::tick_start();
+            }
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
             let list: ID3D12GraphicsCommandList =
                 device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
@@ -2420,6 +2428,10 @@ fn proxy_dispatches_synthetic_frames_with_and_without_ui() {
             queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
             let has_ui = (2..4).contains(&n);
             assert!(proxy.register_ui(has_ui.then_some(&ui)));
+            if pacing {
+                crate::antilag::end_rendering(&chain, true);
+                crate::antilag::assert_proxy_active(&chain);
+            }
             chain.Present(0, DXGI_PRESENT(0)).ok().unwrap();
             queue.Signal(&fence, n + 1).unwrap();
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -2431,6 +2443,10 @@ fn proxy_dispatches_synthetic_frames_with_and_without_ui() {
             println!("frame {n}, UI {has_ui}, callbacks {}", GENERATED[index].load(Relaxed) - baseline);
         }
         assert!(proxy.disable());
+        if pacing {
+            GENERATED_EACH.store(0, Relaxed);
+            RUNNING.store(0, Relaxed);
+        }
         let count = chain.GetLastPresentCount().unwrap().wrapping_sub(first);
         // The proxy forwards this to the real DXGI chain. Counts submissions,
         // not display scanouts or their spacing.
