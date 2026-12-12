@@ -14757,6 +14757,8 @@ pub(crate) fn present_params() -> (u32, DXGI_PRESENT) {
 }
 
 struct Presenter {
+    // Detach callbacks before releasing the swap chain.
+    fsr_proxy: Option<crate::fsrfg::Proxy>,
     swap_chain: IDXGISwapChain3,
     width: u32,
     height: u32,
@@ -15475,6 +15477,9 @@ impl Host {
             // Advance the target-view epoch strictly before `ResizeBuffers`
             // releases the old back buffers (`self.presenter` is locked).
             invalidate_target_views();
+            if let Some(proxy) = &mut p.fsr_proxy && !proxy.disable() {
+                return None;
+            }
             crate::dlssfg::before_resize();
             crate::framewarp::before_resize();
             // SAFETY: no back buffer is held; every submission was waited for.
@@ -15520,7 +15525,10 @@ impl Host {
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         let xefg = crate::xefg::presents();
         let dlssfg_t0 = std::time::Instant::now();
-        let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now);
+        let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now, p.fsr_proxy.as_mut());
+        if !dlssfg_presented && let Some(proxy) = &mut p.fsr_proxy && !proxy.disable() {
+            return None;
+        }
         note_hitch_us(HITCH_DLSSFG, dlssfg_t0.elapsed().as_micros() as u64);
         if dlssfg_presented {
             p.meter.frame(p.hwnd);
@@ -15768,10 +15776,16 @@ impl Host {
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
+            let mut fsr_proxy = None;
             let swap_chain = if let Some(intel) =
                 crate::xefg::swap_chain(&factory, &self.device, &self.queues[crate::queues::GRAPHICS], hwnd, &desc)
             {
                 intel
+            } else if let Some((chain, proxy)) = crate::fsrfg::Proxy::create(
+                larp_shader::emit::host_is_amd(), &factory, &self.queues[crate::queues::GRAPHICS], hwnd, &desc,
+            ) {
+                fsr_proxy = Some(proxy);
+                chain
             } else {
                 factory
                     .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
@@ -15825,6 +15839,7 @@ impl Host {
             );
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
+                fsr_proxy,
                 swap_chain,
                 width,
                 height,

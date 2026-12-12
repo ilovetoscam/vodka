@@ -943,7 +943,7 @@ struct Made {
 
 /// FSR's context, AMD's runtime's, and what it was made for.
 struct Feature {
-    context: crate::fsrfg::Context,
+    context: Arc<crate::fsrfg::Context>,
     made_for: Made,
 }
 
@@ -1088,7 +1088,11 @@ impl Presenting {
     /// Shows one of our pictures: put into the swap chain's buffer on a
     /// list of ours, with the planes over it, then presented.
     fn show(&mut self, host: &Host, shown: Shown) {
-        let Some(pictures) = self.pictures.clone() else { return };
+        self.show_frame(host, shown, false);
+    }
+
+    fn show_frame(&mut self, host: &Host, shown: Shown, proxy: bool) -> bool {
+        let Some(pictures) = self.pictures.clone() else { return false };
         let source = match shown {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
@@ -1098,7 +1102,7 @@ impl Presenting {
             let index = self.swap_chain.GetCurrentBackBufferIndex();
             self.swap_chain.GetBuffer::<ID3D12Resource>(index)
         };
-        let Ok(back) = back else { return };
+        let Ok(back) = back else { return false };
         let (size, format) = self.window;
         // Copied where it has the window's size, drawn stretched where not.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size;
@@ -1141,17 +1145,20 @@ impl Presenting {
             // Until that list has run (or at once, if it did not).
             self.retire(Box::new(panel));
         }
-        if ran {
-            self.present();
+        if !ran {
+            return false;
         }
-    }
-
-    fn present(&self) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
-        let (sync_interval, flags) = crate::host::present_params();
+        let (sync_interval, flags) = if proxy {
+            (0, crate::host::present_flags())
+        } else {
+            crate::host::present_params()
+        };
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(sync_interval, flags) });
+        let result = unsafe { self.swap_chain.Present(sync_interval, flags) };
+        crate::host::presented(result);
         PRESENTED.fetch_add(1, Relaxed);
+        result.is_ok()
     }
 
     /// The title's next frame is here: of what still waits, the generated
@@ -1259,7 +1266,7 @@ fn make_feature(made: Made) -> Option<Feature> {
         card_memory_mb = context.memory / (1 << 20),
         "FSR frame generation: context made"
     );
-    Some(Feature { context, made_for: made })
+    Some(Feature { context: Arc::new(context), made_for: made })
 }
 
 /// A plane the title lays over its picture (a title texture's host copy)
@@ -1369,12 +1376,18 @@ pub(crate) fn present(
     window: [u32; 2],
     format: DXGI_FORMAT,
     plain: bool,
+    mut proxy: Option<&mut crate::fsrfg::Proxy>,
 ) -> bool {
     if crate::xefg::presents() {
         // Intel's swap chain generates (`crate::xefg`): one generator at a time.
         return false;
     }
     let target = wanted();
+    if target != (Generator::Fsr, 1) || format != windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM {
+        if let Some(active) = proxy.take() && !active.disable() {
+            return false;
+        }
+    }
     // DLSS: Streamline generates, presents and paces.
     if target.0 == Generator::Dlss {
         {
@@ -1544,7 +1557,11 @@ pub(crate) fn present(
                     right,
                     forward,
                 };
-                failure = feature.context.generate(list, &frame).err();
+                failure = match proxy.as_deref_mut() {
+                    Some(active) => active.arm(&feature.context)
+                        .and_then(|_| feature.context.generate(list, &frame, true)),
+                    None => feature.context.generate(list, &frame, false),
+                }.err();
                 let to_show: Vec<_> = pictures
                     .generated
                     .iter()
@@ -1586,6 +1603,9 @@ pub(crate) fn present(
                 give_up(generator, format_args!("{FAILURES_TO_GIVE_UP} generations failed in a row, the last: {why}"));
             }
         }
+        if let Some(active) = proxy && !active.disable() {
+            return false;
+        }
         // The title's picture is in ours: shown from there, once.
         p.anew = true;
         p.earlier = None;
@@ -1596,6 +1616,13 @@ pub(crate) fn present(
     p.anew = false;
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
+    if proxy.is_some() {
+        // AMD schedules the interpolated picture. Do not wake the manual pacer.
+        if !p.show_frame(host, Shown::Kept, true) {
+            return aside(p, failed);
+        }
+        return true;
+    }
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
@@ -2229,4 +2256,10 @@ mod tests {
         assert_eq!(copy_slot(&pool, |&key| key == last), Some(CopySlot::Reuse(last)));
         assert_eq!(copy_slot(&pool, |&key| key == 0), Some(CopySlot::Replace(last)));
     }
+}
+
+/// Count successful dispatches separately from application Present calls.
+pub(crate) fn proxy_result(ok: bool) {
+    let counters = if ok { &GENERATED } else { &FAILED };
+    counters[Generator::Fsr.index()].fetch_add(1, Relaxed);
 }

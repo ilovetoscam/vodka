@@ -4,7 +4,7 @@
 //! it, else FSR 3.1's frame interpolation). It generates one frame to each
 //! of the title's.
 //!
-//! It is driven by hand (`frame-interpolation-api.md`, "Dispatch frame
+//! By default it is driven by hand (`frame-interpolation-api.md`, "Dispatch frame
 //! generation"): AMD's replacement swap chain is not made, since
 //! [`crate::dlssfg`] shows and paces the pictures itself. The configuration
 //! and the preparation name `FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY`
@@ -12,7 +12,10 @@
 //! context off the swap chain, as AMD's sample does where it has no
 //! replacement swap chain (`fsrapirendermodule.cpp`).
 //!
-//! A frame of the title's is given to it by three calls, in the order FSR 4
+//! With LARP_FSR_PROXY=1 on native Radeon SDR, the swap chain calls
+//! generation during Present. The existing overlay is blended before Present.
+//!
+//! On the default path a frame of the title's is given to it by three calls, in the order FSR 4
 //! requires (`frame-interpolation-ml.md`, "Call order"), all recorded at the
 //! title's present on [`crate::dlssfg`]'s list, on the graphics queue
 //! (no asynchronous work): the configuration; the preparation, with the
@@ -29,7 +32,11 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12Resource};
+use std::sync::Arc;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Dxgi::{DXGI_SWAP_CHAIN_DESC1, IDXGIFactory2, IDXGISwapChain3, IDXGISwapChain4};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12GraphicsCommandList, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
 };
@@ -279,7 +286,7 @@ impl Drop for Context {
         // Every list of ours that named the context has run (as for NGX's
         // feature, `crate::dlssfg`). The SDK's shutdown configures the
         // context off first to flush its replacement swap chain's work,
-        // which there is none of here.
+        // which Proxy drains before releasing its reference.
         // SAFETY: a context the runtime made.
         let result = unsafe { (api.destroy)(&mut self.handle, std::ptr::null()) };
         if result != OK {
@@ -357,7 +364,7 @@ impl Context {
 
     /// Records the generation of the frame before `f`'s picture on `list`;
     /// Err: the call that failed and its code.
-    pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
+    pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame, proxy: bool) -> Result<(), String> {
         let api = ffx::api().ok_or("no FidelityFX runtime")?;
         if ffx::device_removed() {
             return Err("the host device is removed".to_owned());
@@ -378,21 +385,8 @@ impl Context {
         let frame = self.next.fetch_add(1, Relaxed);
         let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
         let mut handle = self.handle;
-        let configure = Configure {
-            header: Header::new(ffx::CONFIGURE_FRAMEGENERATION),
-            swap_chain: f.swap_chain,
-            present_callback: std::ptr::null(),
-            present_callback_context: std::ptr::null_mut(),
-            generation_callback: std::ptr::null(),
-            generation_callback_context: std::ptr::null_mut(),
-            enabled: true,
-            allow_async: false,
-            hudless: Resource::NONE,
-            flags: NO_SWAP_CHAIN,
-            only_generated: false,
-            rect,
-            frame,
-        };
+        let configure = generation_config(self.handle, f.swap_chain, frame, rect, proxy);
+        let flags = configure.flags;
         // SAFETY: a context the runtime made and a description that lives
         // until the call returns.
         let result = unsafe { (api.configure)(&mut handle, &configure.header) };
@@ -402,7 +396,7 @@ impl Context {
         let prepare = Prepare {
             header: Header::new(ffx::DISPATCH_FRAMEGENERATION_PREPARE_V2),
             frame,
-            flags: NO_SWAP_CHAIN,
+            flags,
             list: list.as_raw(),
             render: f.render,
             jitter: f.jitter,
@@ -425,6 +419,9 @@ impl Context {
         let result = unsafe { (api.dispatch)(&mut handle, &prepare.header) };
         if result != OK {
             return Err(format!("the preparation returned FidelityFX {result}"));
+        }
+        if proxy {
+            return Ok(());
         }
         let mut outputs = [Resource::NONE; 4];
         outputs[0] = ffx::resource(f.output, ffx::STATE_UNORDERED_ACCESS);
@@ -450,9 +447,318 @@ impl Context {
     }
 }
 
+fn generation_config(handle: ffx::Context, swap_chain: *mut c_void, frame: u64, rect: [i32; 4], proxy: bool) -> Configure {
+    let flags = if proxy { 0 } else { NO_SWAP_CHAIN };
+    Configure {
+        header: Header::new(ffx::CONFIGURE_FRAMEGENERATION),
+        swap_chain,
+        present_callback: std::ptr::null(),
+        present_callback_context: std::ptr::null_mut(),
+        generation_callback: if proxy { proxy_generate as *const c_void } else { std::ptr::null() },
+        generation_callback_context: if proxy { handle } else { std::ptr::null_mut() },
+        enabled: true,
+        allow_async: false,
+        hudless: Resource::NONE,
+        flags,
+        only_generated: false,
+        rect,
+        frame,
+    }
+}
+
+/// `FFX_API_*_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_*_DX12` (`ffx_api_framegeneration_dx12.h`).
+const CREATE_SWAP_CHAIN: u64 = 0x0003_0006;
+const WAIT_FOR_PRESENTS: u64 = 0x0003_0007;
+const SWAP_CHAIN_VERSION: u64 = 0x0003_000B;
+/// `FFX_FRAMEGENERATION_SWAPCHAIN_DX12_VERSION` (4.0.0): packed `u32` header
+/// ABI version telling the runtime which C struct layout these descriptors
+/// match (`ffxCreateContextDescFrameGenerationSwapChainVersionDX12`,
+/// `SWAP_CHAIN_VERSION`).
+///
+/// Just like [`HEADERS_VERSION`] (4.0.2) in [`Context::make`] pairs with FSR
+/// frame-generation provider 3.1.6/3.1.7 on RDNA 2/3, this constant identifies
+/// our compile-time header layout — **not** the runtime provider `versionId`.
+/// Provider selection uses a separate chained [`ffx::OverrideVersion`]
+/// (`FFX_API_DESC_TYPE_OVERRIDE_VERSION = 5`) carrying the opaque `u64` ID
+/// returned by [`ffx::versions`].
+const SWAP_CHAIN_HEADERS_VERSION: u32 = 4 << 22;
+/// `ffxCreateContextDescFrameGenerationSwapChainForHwndDX12`.
+#[repr(C)]
+struct SwapChainDesc {
+    header: Header,
+    output: *mut *mut c_void,
+    hwnd: HWND,
+    desc: *const DXGI_SWAP_CHAIN_DESC1,
+    fullscreen_desc: *const c_void,
+    factory: *mut c_void,
+    queue: *mut c_void,
+}
+
+const _: () = assert!(std::mem::size_of::<SwapChainDesc>() == 64);
+
+/// Called by FidelityFX's proxy swap chain during presentation.
+/// The proxy owns `desc`; `Proxy::disable` and `Proxy::drop` drain the proxy
+/// before the generator context `user` is destroyed.
+unsafe extern "C" fn proxy_generate(desc: *mut Header, user: *mut c_void) -> u32 {
+    let mut handle = user;
+    let Some(api) = ffx::api() else {
+        crate::dlssfg::proxy_result(false);
+        return ffx::ERROR;
+    };
+    // SAFETY: `user` is a live AMD FG context handle and `desc` is owned by the runtime for this call.
+    let result = unsafe { (api.dispatch)(&mut handle, desc) };
+    if result == OK {
+        crate::dlssfg::proxy_result(true);
+    } else {
+        crate::dlssfg::proxy_result(false);
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| tracing::warn!(result, "FSR proxy: generation callback returned error (said once)"));
+    }
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| tracing::info!(result, "FSR proxy: first generation callback completed"));
+    result
+}
+
+/// Resolves `LARP_FSR_PROXY`: strictly gated to native Windows AMD GPUs
+/// (`is_amd && !on_wine`) and **opt-in** (`default off`) until RDNA 2 and
+/// RDNA 4 soak reports join the existing RDNA 3 soak. Accepts `1`/`on`/`true`/`yes`
+/// on native Windows AMD; non-AMD GPUs and Wine/Proton always stay on the manual
+/// pacer.
+fn parse_proxy_setting(setting: Option<&str>, is_amd: bool, on_wine: bool) -> bool {
+    if !is_amd || on_wine {
+        return false;
+    }
+    matches!(
+        setting.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
+fn proxy_enabled(is_amd: bool, on_wine: bool) -> bool {
+    static SETTING: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let setting = SETTING.get_or_init(|| std::env::var("LARP_FSR_PROXY").ok());
+    parse_proxy_setting(setting.as_deref(), is_amd, on_wine)
+}
+
+fn pick_swap_chain_version(offered: &[(u64, String)]) -> Option<(u64, &str)> {
+    offered
+        .iter()
+        .find(|(_, n)| n.starts_with("4."))
+        .or_else(|| offered.first())
+        .map(|(id, name)| (*id, name.as_str()))
+}
+
+/// Builds the two FidelityFX version descriptors chained onto `SwapChainDesc`:
+/// - `CreateVersion` (`SWAP_CHAIN_VERSION`): always carries the compile-time
+///   header ABI constant [`SWAP_CHAIN_HEADERS_VERSION`] (`4.0.0`), never the
+///   opaque 64-bit provider ID.
+/// - [`ffx::OverrideVersion`] (`OVERRIDE_VERSION`): passes the exact `u64`
+///   provider ID selected by [`pick_swap_chain_version`] so the loader creates
+///   that provider (`4.x` on RDNA 4, `3.1.7` on earlier GPUs).
+fn swap_chain_version_descs(offered: &[(u64, String)]) -> Option<(CreateVersion, ffx::OverrideVersion, &str)> {
+    let (picked_id, picked_name) = pick_swap_chain_version(offered)?;
+    let header_version = CreateVersion { header: Header::new(SWAP_CHAIN_VERSION), version: SWAP_CHAIN_HEADERS_VERSION };
+    let override_version = ffx::OverrideVersion { header: Header::new(ffx::OVERRIDE_VERSION), version: picked_id };
+    Some((header_version, override_version, picked_name))
+}
+
+/// AMD FidelityFX DX12 frame-interpolation proxy swap chain wrapper.
+///
+/// Must be dropped BEFORE the associated [`IDXGISwapChain3`] inside `Presenter`,
+/// and `handle` is drained & destroyed in [`Drop`] BEFORE `generator` drops.
+pub(crate) struct Proxy {
+    handle: ffx::Context,
+    swap_chain: *mut c_void,
+    generator: Option<Arc<Context>>,
+}
+
+// SAFETY: accessed only under the host presenter lock; callbacks are drained
+// via `WAIT_FOR_PRESENTS` before replacement or destruction.
+unsafe impl Send for Proxy {}
+
+impl Proxy {
+    pub(crate) fn create(
+        is_amd: bool,
+        factory: &IDXGIFactory2,
+        queue: &ID3D12CommandQueue,
+        hwnd: HWND,
+        desc: &DXGI_SWAP_CHAIN_DESC1,
+    ) -> Option<(IDXGISwapChain3, Self)> {
+        if !proxy_enabled(is_amd, crate::host::on_wine())
+            || crate::streamline::active() || crate::xefg::on()
+            || desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM
+        {
+            return None;
+        }
+        let api = ffx::api()?;
+        let offered = ffx::versions(CREATE_SWAP_CHAIN);
+        let (mut version, mut override_version, picked_name) = match swap_chain_version_descs(&offered) {
+            Some(found) => found,
+            None => {
+                tracing::info!("FSR proxy: FidelityFX runtime offers no DX12 swap-chain provider; using manual pacer");
+                return None;
+            }
+        };
+        version.header.next = &mut override_version.header;
+        let mut output = std::ptr::null_mut();
+        let mut request = SwapChainDesc {
+            header: Header { kind: CREATE_SWAP_CHAIN, next: &mut version.header },
+            output: &mut output, hwnd, desc, fullscreen_desc: std::ptr::null(),
+            factory: factory.as_raw(), queue: queue.as_raw(),
+        };
+        let mut proxy = Self { handle: std::ptr::null_mut(), swap_chain: std::ptr::null_mut(), generator: None };
+        // SAFETY: `request` and its linked descriptors remain live across creation.
+        let result = unsafe { (api.create)(&mut proxy.handle, &mut request.header, std::ptr::null()) };
+        if result != OK || output.is_null() || proxy.handle.is_null() {
+            tracing::warn!(result, picked = picked_name, "FSR proxy: could not create swap chain; falling back to manual pacer");
+            return None;
+        }
+        // SAFETY: FidelityFX returns an owned COM reference to `IDXGISwapChain4`.
+        let raw_chain = unsafe { IDXGISwapChain4::from_raw(output) };
+        let Ok(chain) = raw_chain.cast::<IDXGISwapChain3>() else {
+            drop(proxy);
+            drop(raw_chain);
+            return None;
+        };
+        proxy.swap_chain = chain.as_raw();
+        let running = ffx::provider(&mut proxy.handle).unwrap_or_else(|| picked_name.to_owned());
+        let names: Vec<&str> = offered.iter().map(|(_, n)| n.as_str()).collect();
+        tracing::info!(
+            provider = %running,
+            picked = picked_name,
+            offered = ?names,
+            "FSR proxy: AMD FidelityFX swap chain enabled (opt-in via LARP_FSR_PROXY=1; unset or 0 for manual pacer)"
+        );
+        Some((chain, proxy))
+    }
+
+    // Hold the callback target independently of the command list's retirement fence.
+    pub(crate) fn arm(&mut self, context: &Arc<Context>) -> Result<(), String> {
+        if self.generator.as_ref().is_some_and(|old| !Arc::ptr_eq(old, context)) && !self.disable() {
+            return Err("could not drain previous FSR callback".into());
+        }
+        self.generator = Some(context.clone());
+        Ok(())
+    }
+
+    pub(crate) fn disable(&mut self) -> bool {
+        let Some(generator) = self.generator.as_ref() else { return true };
+        let Some(api) = ffx::api() else { return false };
+        let swap_chain = self.swap_chain;
+        let config = Configure {
+            header: Header::new(ffx::CONFIGURE_FRAMEGENERATION), swap_chain,
+            present_callback: std::ptr::null(), present_callback_context: std::ptr::null_mut(),
+            generation_callback: std::ptr::null(), generation_callback_context: std::ptr::null_mut(),
+            enabled: false, allow_async: false, hudless: Resource::NONE, flags: 0,
+            only_generated: false, rect: [0; 4], frame: generator.next.fetch_add(1, Relaxed),
+        };
+        let mut gen_handle = generator.handle;
+        // SAFETY: the presenter owns both handles until the callback has drained.
+        let detached = unsafe { (api.configure)(&mut gen_handle, &config.header) };
+        let drained = unsafe { (api.dispatch)(&mut self.handle, &mut Header::new(WAIT_FOR_PRESENTS)) };
+        if detached != OK || drained != OK {
+            tracing::warn!(detached, drained, "FSR proxy could not detach and drain");
+            return false;
+        }
+        self.generator = None;
+        true
+    }
+}
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        let detached = self.disable();
+        if let Some(api) = ffx::api().filter(|_| !self.handle.is_null()) {
+            // Drain and destroy the proxy swap-chain context BEFORE `self.generator` drops.
+            // SAFETY: the proxy still owns the callback target and the chain is live.
+            let destroyed = unsafe {
+                (api.dispatch)(&mut self.handle, &mut Header::new(WAIT_FOR_PRESENTS));
+                (api.destroy)(&mut self.handle, std::ptr::null())
+            };
+            if !detached && destroyed != OK {
+                // Both shutdown paths failed. A late callback must never use a freed context.
+                tracing::error!(destroyed, "FSR proxy shutdown failed, retaining callback target");
+                std::mem::forget(self.generator.take());
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{unfit_context, unfit_frame};
+    use super::{parse_proxy_setting, pick_swap_chain_version, swap_chain_version_descs, SWAP_CHAIN_VERSION, SWAP_CHAIN_HEADERS_VERSION, ffx};
+
+    #[test]
+    fn only_proxy_mode_registers_a_generation_callback() {
+        let handle = std::ptr::dangling_mut::<u8>().cast();
+        let config = |proxy| super::generation_config(handle, std::ptr::null_mut(), 17, [0, 0, 2560, 1440], proxy);
+        let manual = config(false);
+        assert_eq!(manual.flags, super::NO_SWAP_CHAIN);
+        assert!(manual.generation_callback.is_null());
+        assert!(manual.generation_callback_context.is_null());
+        let proxy = config(true);
+        assert_eq!(proxy.flags, 0);
+        assert!(!proxy.generation_callback.is_null());
+        assert_eq!(proxy.generation_callback_context, handle);
+        assert_eq!(proxy.frame, manual.frame);
+        assert_eq!(proxy.rect, manual.rect);
+    }
+
+    #[test]
+    fn pick_swap_chain_version_prefers_4_x_and_falls_back_to_newest() {
+        let both = vec![(1, "4.0.1".to_owned()), (2, "4.0.0".to_owned()), (3, "3.1.7".to_owned())];
+        assert_eq!(pick_swap_chain_version(&both), Some((1, "4.0.1")));
+        let future = vec![(50, "4.1.0".to_owned()), (2, "4.0.0".to_owned())];
+        assert_eq!(pick_swap_chain_version(&future), Some((50, "4.1.0")));
+        let rdna4_reordered = vec![(3, "3.1.7".to_owned()), (2, "4.0.0".to_owned())];
+        assert_eq!(pick_swap_chain_version(&rdna4_reordered), Some((2, "4.0.0")));
+        let rdna3 = vec![(9, "3.1.7".to_owned()), (10, "3.1.6".to_owned())];
+        assert_eq!(pick_swap_chain_version(&rdna3), Some((9, "3.1.7")));
+        assert_eq!(pick_swap_chain_version(&[]), None);
+    }
+
+    #[test]
+    fn swap_chain_version_descs_requests_3_1_7_provider_id_with_header_abi_intact() {
+        let rdna2_or_3 = vec![(0x0003_0001_0007, "3.1.7".to_owned()), (0x0003_0001_0006, "3.1.6".to_owned())];
+        let (header_ver, override_ver, name) = swap_chain_version_descs(&rdna2_or_3).expect("3.1.7 selected");
+        assert_eq!(name, "3.1.7");
+        // CreateVersion carries the compile-time header struct ABI (`4.0.0`), never the truncated provider ID.
+        assert_eq!(header_ver.header.kind, SWAP_CHAIN_VERSION);
+        assert_eq!(header_ver.version, SWAP_CHAIN_HEADERS_VERSION);
+        // ffxOverrideVersion carries the full opaque 64-bit provider versionId from QUERY_GET_VERSIONS.
+        assert_eq!(override_ver.header.kind, ffx::OVERRIDE_VERSION);
+        assert_eq!(override_ver.version, 0x0003_0001_0007);
+
+        let rdna4 = vec![(0x0003_0001_0007, "3.1.7".to_owned()), (0x0004_0000_0000, "4.0.0".to_owned())];
+        let (header_ver, override_ver, name) = swap_chain_version_descs(&rdna4).expect("4.0.0 selected");
+        assert_eq!(name, "4.0.0");
+        assert_eq!(header_ver.version, SWAP_CHAIN_HEADERS_VERSION);
+        assert_eq!(override_ver.version, 0x0004_0000_0000);
+
+        assert!(swap_chain_version_descs(&[]).is_none());
+    }
+
+    #[test]
+    fn proxy_setting_is_opt_in_and_native_amd_only() {
+        // Default off everywhere pending RDNA 2 / RDNA 4 soak coverage.
+        assert!(!parse_proxy_setting(None, true, false));
+        assert!(!parse_proxy_setting(None, false, false));
+        assert!(!parse_proxy_setting(None, true, true));
+        assert!(!parse_proxy_setting(None, false, true));
+        for off in ["", "   ", "0", " 0 ", "off", "OFF", "false", "no", "maybe"] {
+            assert!(!parse_proxy_setting(Some(off), true, false), "off={off:?}");
+        }
+        // Opt-in enables only on native Windows AMD (`is_amd && !on_wine`).
+        for on in ["1", " 1 ", "on", "ON", "true", "yes"] {
+            assert!(parse_proxy_setting(Some(on), true, false), "on={on:?}");
+            assert!(!parse_proxy_setting(Some(on), false, false), "non-amd={on:?}");
+            assert!(!parse_proxy_setting(Some(on), true, true), "wine-amd={on:?}");
+            assert!(!parse_proxy_setting(Some(on), false, true), "wine-other={on:?}");
+        }
+    }
+
 
     #[test]
     fn a_context_is_asked_only_for_sizes_and_a_format_it_can_take() {

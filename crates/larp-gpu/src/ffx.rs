@@ -374,3 +374,19 @@ fn load() -> Result<String, String> {
     let framegeneration = names(CREATE_FRAMEGENERATION);
     Ok(format!("FidelityFX loader {path}; upscaler versions {upscaler}; frame generation versions {framegeneration}"))
 }
+
+/// `FFX_API_DESC_TYPE_OVERRIDE_VERSION`: selects a specific AMD FidelityFX
+/// provider by its `version_id` from [`versions`]. AMD runtime only.
+pub const OVERRIDE_VERSION: u64 = 5;
+
+/// `ffxOverrideVersion` (`ffx_api.h`): optional chained header passed to
+/// `ffxCreateContext` to pin an AMD FidelityFX provider version.
+#[repr(C)]
+pub struct OverrideVersion {
+    pub header: Header,
+    pub version: u64,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<OverrideVersion>() == 24);
+};
