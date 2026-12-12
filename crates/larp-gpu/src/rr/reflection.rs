@@ -34,20 +34,176 @@ pub(crate) enum Role {
     Resolve,
 }
 
-// Only adjacent non-empty direct dispatches can form a pair. The other
-// spatial variant has no verified hit-distance binding.
-pub(crate) fn role(hash: &str, groups: [u32; 3], same_list: bool) -> Option<Role> {
-    if groups.contains(&0) {
-        return None;
+#[derive(Clone, Copy)]
+pub(crate) enum Work<'a> {
+    Direct([u32; 3]),
+    Indirect(Args<'a>),
+}
+
+impl<'a> Work<'a> {
+    pub(crate) fn indirect(
+        buffer: &'a ID3D12Resource,
+        offset: u64,
+        max: u32,
+        count: Option<u64>,
+        stride: u32,
+    ) -> Option<Self> {
+        (max == 1 && count.is_none() && stride >= 12 && stride.is_multiple_of(4))
+            .then_some(Self::Indirect(Args(buffer, offset)))
     }
-    match hash {
-        "63381c3250b287fa" => Some(Role::Spatial),
-        "71883e40620a567a" if same_list => Some(Role::Resolve),
-        _ => None,
+
+    pub(crate) fn args(self) -> Option<Args<'a>> {
+        match self {
+            Self::Direct(_) => None,
+            Self::Indirect(args) => Some(args),
+        }
+    }
+
+    pub(crate) fn role(self, hash: &str, same_list: bool) -> Option<Role> {
+        if let Self::Direct(groups) = self
+            && groups.contains(&0)
+        {
+            return None;
+        }
+        // The second spatial variant has no verified hit-distance binding.
+        match hash {
+            "63381c3250b287fa" => Some(Role::Spatial),
+            "71883e40620a567a" if same_list => Some(Role::Resolve),
+            _ => None,
+        }
     }
 }
 
+// Single-record ExecuteIndirect. Read the bounded record the host executes,
+// including the first split record (later parts can only have smaller x).
+// No count-buffer or multi-record inference from a CPU-side maximum.
+#[derive(Clone, Copy)]
+pub(crate) struct Args<'a>(&'a ID3D12Resource, u64);
+
+struct Gate {
+    buffer: Arc<ID3D12Resource>,
+    mask: u32,
+}
+
+impl Gate {
+    fn new(list: &HostList) -> Option<Self> {
+        static POOL: Mutex<Vec<Arc<ID3D12Resource>>> = Mutex::new(Vec::new());
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let buffer = if let Some(b) = pool.iter().find(|b| Arc::strong_count(b) == 1) {
+            b.clone()
+        } else {
+            if pool.len() >= 8 {
+                return None;
+            }
+            let b = Arc::new(crate::host::host()?.uav_buffer(crate::hostmem::Pool::Bind, 32)?);
+            pool.push(b.clone());
+            b
+        };
+        // Even a dropped pair may have a pending snapshot on the GPU.
+        list.hold(Box::new(buffer.clone()));
+        Some(Self { buffer, mask: 0 })
+    }
+
+    fn snapshot(&mut self, list: &HostList, Args(src, at): Args<'_>, second: bool) -> bool {
+        // SAFETY: the source belongs to this recording and is retained below.
+        let d = unsafe { src.GetDesc() };
+        if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+            || at % 4 != 0
+            || at.checked_add(12).is_none_or(|end| end > d.Width)
+        {
+            return false;
+        }
+        let offset = if second { 12 } else { 0 };
+        self.mask |= if second { 2 } else { 1 };
+        list.keep(src);
+        list.note_gpu_work();
+        // The title and clamp barriers order indirect fetches, not copy reads.
+        barriers::buffer_wait(
+            list,
+            src,
+            [
+                barriers::SYNC_ALL,
+                barriers::SYNC_COPY | barriers::SYNC_EXECUTE_INDIRECT,
+            ],
+            [barriers::ACCESS_COMMON, barriers::ACCESS_COMMON],
+        );
+
+        // SAFETY: disjoint 12-byte regions in our private 32-byte buffer.
+        unsafe {
+            list.list
+                .CopyBufferRegion(self.buffer.as_ref(), offset, src, at, 12);
+        }
+        // The source may be reused by an argument writer after ExecuteIndirect.
+        barriers::buffer_wait(
+            list,
+            src,
+            [barriers::SYNC_COPY, barriers::SYNC_ALL],
+            [barriers::ACCESS_COPY_SOURCE, barriers::ACCESS_COMMON],
+        );
+        true
+    }
+
+    fn begin(&self, list: &HostList, pass: &Pass) {
+        let b = self.buffer.as_ref();
+        barriers::buffer_wait(
+            list,
+            b,
+            [barriers::SYNC_COPY, barriers::SYNC_COMPUTE_SHADING],
+            [
+                barriers::ACCESS_COPY_DEST,
+                barriers::ACCESS_UNORDERED_ACCESS,
+            ],
+        );
+        // SAFETY: the list holds this unique slot through retirement.
+        unsafe {
+            list.list.SetComputeRootSignature(&pass.root);
+            list.list.SetPipelineState(&pass.pso);
+            list.list
+                .SetComputeRootUnorderedAccessView(0, b.GetGPUVirtualAddress());
+            list.list.SetComputeRoot32BitConstant(1, self.mask, 0);
+            list.list.Dispatch(1, 1, 1);
+            // PREDICATION and INDIRECT_ARGUMENT share the same sync/access bits.
+            barriers::buffer_wait(
+                list,
+                b,
+                [
+                    barriers::SYNC_COMPUTE_SHADING,
+                    barriers::SYNC_EXECUTE_INDIRECT,
+                ],
+                [
+                    barriers::ACCESS_UNORDERED_ACCESS,
+                    barriers::ACCESS_INDIRECT_ARGUMENT,
+                ],
+            );
+            list.list
+                .SetPredication(b, 24, D3D12_PREDICATION_OP_EQUAL_ZERO);
+        }
+    }
+
+    fn end(&self, list: &HostList) {
+        // SAFETY: no other pass on the list installs predication. Restore
+        // unconditional execution before the original temporal resolve.
+        unsafe {
+            list.list
+                .SetPredication(None, 0, D3D12_PREDICATION_OP_EQUAL_ZERO)
+        };
+    }
+}
+
+const CHECK: &str = r#"
+RWByteAddressBuffer args : register(u0);
+cbuffer Mode : register(b0) { uint mask; };
+[RootSignature("UAV(u0), RootConstants(num32BitConstants=1,b0)")]
+[numthreads(1,1,1)]
+void main() {
+    bool spatial = (mask & 1) == 0 || all(args.Load3(0) != 0);
+    bool resolve = (mask & 2) == 0 || all(args.Load3(12) != 0);
+    args.Store2(24, uint2(spatial && resolve ? 1u : 0u, 0u));
+}
+"#;
+
 pub(crate) struct Pair {
+    gate: Option<Gate>,
     color: Weak<HostTexture>,
     hit: Weak<HostTexture>,
     size: [u32; 2],
@@ -83,10 +239,28 @@ impl Pair {
             }
         }
         Some(Self {
+            gate: None,
             color: color?,
             hit: hit?,
             size,
         })
+    }
+
+    pub(crate) fn snapshot(
+        mut self,
+        list: &HostList,
+        args: Option<Args<'_>>,
+        second: bool,
+    ) -> Option<Self> {
+        if let Some(args) = args {
+            if self.gate.is_none() {
+                self.gate = Some(Gate::new(list)?);
+            }
+            if !self.gate.as_mut()?.snapshot(list, args, second) {
+                return None;
+            }
+        }
+        Some(self)
     }
 
     pub(crate) fn resolve(
@@ -113,13 +287,19 @@ impl Pair {
         };
         // Require an explicit read layout. A common layout alone is not
         // evidence of a transition from the preceding UAV writes.
-        if ![layout, hit_layout]
-            .into_iter()
-            .all(|l| l != barriers::LAYOUT_COMMON && barriers::holds(l, barriers::ACCESS_SHADER_RESOURCE))
-        {
+        if ![layout, hit_layout].into_iter().all(|l| {
+            l != barriers::LAYOUT_COMMON && barriers::holds(l, barriers::ACCESS_SHADER_RESOURCE)
+        }) {
             return false;
         }
-        match record(list, &color.texture, &hit.texture, self.size, layout) {
+        match record(
+            list,
+            &color.texture,
+            &hit.texture,
+            self.size,
+            layout,
+            self.gate.as_ref(),
+        ) {
             Ok(()) => {
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(
@@ -141,9 +321,9 @@ struct Pass {
     pso: ID3D12PipelineState,
 }
 
-fn build(device: &ID3D12Device) -> Result<Pass, String> {
+fn build(device: &ID3D12Device, source: &str) -> Result<Pass, String> {
     let code = crate::host::compile(
-        include_str!("reflection.hlsl"),
+        source,
         windows::core::s!("main"),
         windows::core::s!("cs_5_1"),
     )
@@ -196,13 +376,24 @@ fn record(
     hit: &ID3D12Resource,
     size: [u32; 2],
     layout: u32,
+    gate: Option<&Gate>,
 ) -> Result<(), String> {
     static PASS: OnceLock<Result<Pass, String>> = OnceLock::new();
     let device = &crate::host::host().ok_or("no device")?.device;
     let pass = PASS
-        .get_or_init(|| build(device))
+        .get_or_init(|| build(device, include_str!("reflection.hlsl")))
         .as_ref()
         .map_err(Clone::clone)?;
+    static CHECK_PASS: OnceLock<Result<Pass, String>> = OnceLock::new();
+    let check = gate
+        .map(|g| {
+            CHECK_PASS
+                .get_or_init(|| build(device, CHECK))
+                .as_ref()
+                .map(|p| (g, p))
+                .map_err(Clone::clone)
+        })
+        .transpose()?;
     let temp = scratch(device, size)?;
     let (heap, slot) = convert::views_slot(list, device).map_err(|e| e.to_string())?;
     list.keep(&heap);
@@ -231,6 +422,9 @@ fn record(
         let table = D3D12_GPU_DESCRIPTOR_HANDLE {
             ptr: heap.GetGPUDescriptorHandleForHeapStart().ptr + offset as u64,
         };
+        if let Some((g, p)) = check {
+            g.begin(list, p);
+        }
         barriers::record_textures(&list.list, &[write]);
         list.list.SetDescriptorHeaps(&[Some(heap.clone())]);
         list.list.SetComputeRootSignature(&pass.root);
@@ -242,6 +436,9 @@ fn record(
         barriers::record_textures(&list.list, &[to_src, to_dst]);
         list.list.CopyResource(color, temp.as_ref());
         barriers::record_textures(&list.list, &[from_src, from_dst]);
+        if let Some((g, _)) = check {
+            g.end(list);
+        }
     }
     Ok(())
 }
@@ -255,15 +452,21 @@ mod tests {
         let spatial = "63381c3250b287fa";
         let resolve = "71883e40620a567a";
         for groups in [[0, 1, 1], [1, 0, 1], [1, 1, 0]] {
-            assert_eq!(role(spatial, groups, false), None);
-            assert_eq!(role(resolve, groups, true), None);
+            assert_eq!(Work::Direct(groups).role(spatial, false), None);
+            assert_eq!(Work::Direct(groups).role(resolve, true), None);
         }
         let groups = [30, 17, 1];
-        assert_eq!(role(spatial, groups, false), Some(Role::Spatial));
-        assert_eq!(role(resolve, groups, true), Some(Role::Resolve));
-        assert_eq!(role(resolve, groups, false), None);
-        assert_eq!(role("ff6fdf23ce0b9048", groups, true), None);
-        assert_eq!(role("other", groups, true), None);
+        assert_eq!(
+            Work::Direct(groups).role(spatial, false),
+            Some(Role::Spatial)
+        );
+        assert_eq!(
+            Work::Direct(groups).role(resolve, true),
+            Some(Role::Resolve)
+        );
+        assert_eq!(Work::Direct(groups).role(resolve, false), None);
+        assert_eq!(Work::Direct(groups).role("ff6fdf23ce0b9048", true), None);
+        assert_eq!(Work::Direct(groups).role("other", true), None);
     }
 
     #[test]
@@ -292,6 +495,23 @@ mod tests {
     #[test]
     #[ignore = "requires a physical Radeon with enhanced barriers and LARP_RDNA_REFLECTIONS=1"]
     fn radeon_reflection_outliers_and_edges() {
+        for (spatial, resolve, expected) in [
+            (None, None, true),
+            (Some([1, 1, 1]), Some([65536, 1, 1]), true),
+            (Some([1, 1, 1]), Some([4096, 4096, 1]), false),
+            (Some([3, 2, 1]), Some([1, 1, 1]), true),
+            (Some([0, 2, 1]), Some([1, 1, 1]), false),
+            (Some([3, 2, 1]), Some([1, 0, 1]), false),
+            (None, Some([1, 1, 0]), false),
+            (Some([0, 2, 1]), None, false),
+            (Some([1, 1, 1]), None, true),
+            (None, Some([1, 1, 1]), true),
+        ] {
+            check_pixels(spatial, resolve, expected);
+        }
+    }
+
+    fn check_pixels(spatial: Option<[u32; 3]>, resolve: Option<[u32; 3]>, filtered: bool) {
         use windows::Win32::Foundation::RECT;
         let host = crate::host::host().unwrap();
         assert!(enabled());
@@ -390,8 +610,103 @@ mod tests {
             let c = scratch(device, size).unwrap();
             assert!(scratch(device, size).is_err());
             assert!(!Arc::ptr_eq(&a, &b) && !Arc::ptr_eq(&b, &c));
-            drop((a,b,c));
-            assert!(pair().resolve(&list, [color.clone(), hit.clone()].into_iter()));
+            drop((a, b, c));
+            let (src, data) = host.upload_buffer(crate::hostmem::Pool::Bind, 32).unwrap();
+            data.add(4)
+                .cast::<[u32; 3]>()
+                .write_unaligned(spatial.unwrap_or_default());
+            data.add(20)
+                .cast::<[u32; 3]>()
+                .write_unaligned(resolve.unwrap_or_default());
+            assert!(
+                pair()
+                    .snapshot(&list, Some(Args(&src, u64::MAX - 3)), false)
+                    .is_none()
+            );
+            assert!(pair().snapshot(&list, Some(Args(&src, 1)), false).is_none());
+            for (max, count, stride) in [
+                (0, None, 12),
+                (2, None, 12),
+                (1, Some(0), 12),
+                (1, None, 8),
+                (1, None, 13),
+            ] {
+                assert!(Work::indirect(&src, 4, max, count, stride).is_none());
+            }
+            let spatial_work = spatial
+                .map(|_| Work::indirect(&src, 4, 1, None, 12).unwrap())
+                .unwrap_or(Work::Direct([1; 3]));
+            assert_eq!(
+                spatial_work.role("63381c3250b287fa", false),
+                Some(Role::Spatial)
+            );
+            let pending = pair().snapshot(&list, spatial_work.args(), false).unwrap();
+            let counter = host.uav_buffer(crate::hostmem::Pool::Bind, 8).unwrap();
+            let (zero, zeros) = host.upload_buffer(crate::hostmem::Pool::Bind, 8).unwrap();
+            zeros.cast::<u64>().write_unaligned(0);
+            list.list.CopyBufferRegion(&counter, 0, &zero, 0, 8);
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &counter,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+            let probe = build(
+                device,
+                r#"
+                RWByteAddressBuffer count : register(u0);
+                cbuffer Index : register(b0) { uint offset; };
+                [RootSignature("UAV(u0), RootConstants(num32BitConstants=1,b0)")]
+                [numthreads(1,1,1)]
+                void main() { uint old; count.InterlockedAdd(offset, 1, old); }
+            "#,
+            )
+            .unwrap();
+            let sig = crate::draw::host_signature_made(2, 12).unwrap();
+            let run = |arg: Option<Args<'_>>, offset: u32| {
+                list.list.SetComputeRootSignature(&probe.root);
+                list.list.SetPipelineState(&probe.pso);
+                list.list
+                    .SetComputeRootUnorderedAccessView(0, counter.GetGPUVirtualAddress());
+                list.list.SetComputeRoot32BitConstant(1, offset, 0);
+                if let Some(Args(b, at)) = arg {
+                    list.list.ExecuteIndirect(&sig, 1, b, at, None, 0);
+                } else {
+                    list.list.Dispatch(1, 1, 1);
+                }
+            };
+            run(spatial.map(|_| Args(&src, 4)), 0);
+            let split = resolve.map(|_| {
+                crate::indirect::bound_split(&list, (&src, 20), "71883e40620a567a").unwrap()
+            });
+            let resolve_work = split
+                .as_ref()
+                .map(|(b, at)| Work::indirect(b, *at, 1, None, 12).unwrap())
+                .unwrap_or(Work::Direct([1; 3]));
+            assert_eq!(
+                resolve_work.role("71883e40620a567a", true),
+                Some(Role::Resolve)
+            );
+            let pending = pending.snapshot(&list, resolve_work.args(), true).unwrap();
+            assert!(pending.resolve(&list, [color.clone(), hit.clone()].into_iter()));
+            if let Some((b, at)) = &split {
+                for part in 0..crate::indirect::SPLIT {
+                    run(
+                        Some(Args(b, *at + u64::from(part) * crate::indirect::PART_BYTES)),
+                        4,
+                    );
+                }
+            } else {
+                run(None, 4);
+            }
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &counter,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            let counts = host
+                .read_back_buffer(crate::hostmem::Pool::ReadBack, 8)
+                .unwrap();
+            list.list.CopyBufferRegion(&counts, 0, &counter, 0, 8);
             list.list.ResourceBarrier(&[crate::host::transition(
                 &color.texture,
                 D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
@@ -409,6 +724,20 @@ mod tests {
             }
             assert_eq!(fence.GetCompletedValue(), 1);
             let mut ptr = std::ptr::null_mut();
+            counts.Map(0, None, Some(&mut ptr)).unwrap();
+            let actual = ptr.cast::<[u32; 2]>().read_unaligned();
+            counts.Unmap(0, None);
+            let groups = |v: Option<[u32; 3]>| v.unwrap_or([1; 3]).iter().product::<u32>();
+            let expected = [
+                groups(spatial),
+                if groups(resolve) > 1 << 20 {
+                    0
+                } else {
+                    groups(resolve)
+                },
+            ];
+            assert_eq!(actual, expected);
+            eprintln!("executed {actual:?}, filter {filtered}");
             buffer.Map(0, None, Some(&mut ptr)).unwrap();
             let mut values = Vec::new();
             for y in 0..9 {
@@ -421,11 +750,14 @@ mod tests {
             device.GetDeviceRemovedReason().unwrap();
             for (i, pixel) in values.iter().enumerate() {
                 let expected = match (i % 17, i / 17) {
-                    (4, 4) => [0x4000, 0x3c00, 0x3800, 0x3800],
-                    (0 | 8 | 12, 4) => [0x4c00, 0x4800, 0x4400, 0x3800],
+                    (4, 4) if filtered => [0x4000, 0x3c00, 0x3800, 0x3800],
+                    (0 | 4 | 8 | 12, 4) => [0x4c00, 0x4800, 0x4400, 0x3800],
                     _ => [0x3c00, 0x3800, 0x3400, 0x3800],
                 };
-                assert_eq!(*pixel, expected, "pixel {i}");
+                assert_eq!(
+                    *pixel, expected,
+                    "pixel {i}, spatial={spatial:?}, resolve={resolve:?}"
+                );
             }
         }
     }

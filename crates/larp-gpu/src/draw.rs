@@ -5113,7 +5113,7 @@ impl State {
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
         self.observe_rr_dispatch(p);
-        if !self.reflection_dispatch(list, p, [x, y, z], prior) {
+        if !self.reflection_dispatch(list, p, crate::rr::reflection::Work::Direct([x, y, z]), prior) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -6080,20 +6080,20 @@ impl State {
         &mut self,
         list: &HostList,
         p: &HostPipeline,
-        groups: [u32; 3],
+        work: crate::rr::reflection::Work<'_>,
         prior: Option<Box<(u64, crate::rr::reflection::Pair)>>,
     ) -> bool {
         if !crate::rr::reflection::enabled() || list.compute {
             return true;
         }
         let Some(stage) = p.stages.first() else { return true };
-        let Some(role) = crate::rr::reflection::role(
+        let Some(role) = work.role(
             stage.shader.hash.as_str(),
-            groups,
             prior.as_ref().is_some_and(|pair| pair.0 == list.id()),
         ) else {
             return true;
         };
+        let args = work.args();
         let producer = matches!(role, crate::rr::reflection::Role::Spatial);
         let kind = if producer { ResourceType::Uav } else { ResourceType::Srv };
         let translated = stage.translated();
@@ -6123,8 +6123,13 @@ impl State {
             Some((u.slot, u.table_offset_dwords, copy))
         });
         if producer {
-            self.reflection = crate::rr::reflection::Pair::from_outputs(resources).map(|pair| Box::new((list.id(), pair)));
-        } else if let Some((_, pair)) = prior.map(|b| *b) && pair.resolve(list, resources.map(|(_, _, tex)| tex)) {
+            self.reflection = crate::rr::reflection::Pair::from_outputs(resources)
+                .and_then(|pair| pair.snapshot(list, args, false))
+                .map(|pair| Box::new((list.id(), pair)));
+        } else if let Some((_, pair)) = prior.map(|b| *b)
+            && let Some(pair) = pair.snapshot(list, args, true)
+            && pair.resolve(list, resources.map(|(_, _, tex)| tex))
+        {
             self.after_foreign(list);
             return self.bind(list, p, true);
         }
@@ -8034,7 +8039,7 @@ impl State {
         let _event = const { crate::pix::Event::new("execute_indirect") }.begin(&list.list);
         // ExecuteIndirect may run zero commands or dispatch zero groups.
         // Never infer an executed spatial/temporal pass from its CPU limit.
-        self.reflection = None;
+        let prior = self.reflection.take();
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
@@ -8248,6 +8253,14 @@ impl State {
         }
         if exec_kind == DISPATCH {
             self.observe_rr_dispatch(p);
+            // The CPU knows only the record count. The GPU checks the actual
+            // dimensions of both records before filtering or copying back.
+            if let Some(work) = crate::rr::reflection::Work::indirect(bounded, at, max, count, exec_stride)
+                && !self.reflection_dispatch(list, p, work, prior)
+            {
+                why("rebind after reflection filter failed");
+                return false;
+            }
         }
         // Any dispatch/mesh or storing draw could modify indirect buffers read later.
         if matches!(kind, DISPATCH | MESH) || p.stages.iter().any(|s| s.translated().stores) {
@@ -8439,7 +8452,7 @@ fn host_signature_cloned(kind: u32, stride: u32) -> Option<ID3D12CommandSignatur
 }
 
 /// [`host_signature`], from the signatures every thread shares.
-fn host_signature_made(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
+pub(crate) fn host_signature_made(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
     static MADE: std::sync::Mutex<Vec<((u32, u32), ID3D12CommandSignature)>> =
         std::sync::Mutex::new(Vec::new());
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());

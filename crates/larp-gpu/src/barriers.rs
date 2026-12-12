@@ -1279,10 +1279,16 @@ pub(crate) fn clamp_after(list: &HostList, dst: &ID3D12Resource) {
         recorded(list, stats::SITE_CLAMP_AFTER);
         crate::passes::by(stats::SITE_CLAMP_AFTER);
     }
+    buffer_wait(list, dst, [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
+        [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT]);
+}
+
+/// Order only the buffer whose data is handed to the next operation.
+pub(crate) fn buffer_wait(list: &HostList, dst: &ID3D12Resource, sync: [u32; 2], access: [u32; 2]) {
     list.note_gpu_barrier_work();
     let barrier = Buffer {
-        sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
-        access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+        sync,
+        access,
         resource: dst.as_raw(),
         offset: 0,
         size: u64::MAX,
