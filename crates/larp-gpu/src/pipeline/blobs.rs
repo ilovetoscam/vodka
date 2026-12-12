@@ -1312,6 +1312,15 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "requires a physical Windows Radeon adapter"]
+    fn radeon_driver_namespace() {
+        let adapter = super::windows_host().expect("DXGI adapter and driver");
+        println!("PSO namespace {}", adapter.tag());
+        assert_eq!(adapter.vendor, 0x1002);
+        assert!(adapter.device != 0 && adapter.driver != "0.0.0.0");
+    }
+
     use super::*;
 
     #[test]
