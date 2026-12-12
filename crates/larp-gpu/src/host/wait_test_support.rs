@@ -128,3 +128,50 @@ fn wait_for_marker(fence: &ID3D12Fence, value: u64) {
         std::thread::sleep(Duration::from_millis(1));
     }
 }
+
+#[test]
+#[ignore = "requires a native Radeon D3D12 device with ordered tile mappings"]
+fn radeon_alias_pool_maps_reserved_targets_and_signals() {
+    use crate::poolheap;
+    let host = host().expect("D3D12 host");
+    println!("D3D12 adapter: {}", adapter_name(host));
+    assert!(host.is_amd() && !on_wine() && host.tiles_after_copies());
+    let _submission = host.submitted.lock().unwrap();
+    let desc = poolheap::reserved_desc(&D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 512, Height: 512, DepthOrArraySize: 1, MipLevels: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ..Default::default()
+    });
+    // SAFETY: local resources and heap stay alive through the graphics fence.
+    unsafe {
+        let make = || {
+            let mut resource: Option<ID3D12Resource> = None;
+            host.device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut resource).unwrap();
+            resource.unwrap()
+        };
+        let targets = [make(), make()];
+        let mut count = 0;
+        host.device.GetResourceTiling(&targets[0], Some(&mut count), None, None, None, 0, std::ptr::null_mut());
+        assert!(count > 0);
+        let mut heap: Option<ID3D12Heap> = None;
+        let bytes = u64::from(count) * 65536;
+        host.device.CreateHeap(&D3D12_HEAP_DESC {
+            SizeInBytes: bytes,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            ..Default::default()
+        }, &mut heap).unwrap();
+        let heap = heap.unwrap();
+        let tiles: Vec<_> = (0..count).collect();
+        for target in &targets {
+            assert!(poolheap::map(target, &heap, &tiles));
+        }
+        let before = host.tiles_sent.load(Ordering::Acquire);
+        poolheap::send(host);
+        assert!(host.tiles_sent.load(Ordering::Acquire) > before);
+        wait_for_marker(&host.tiles_fence, before + 1);
+        println!("two reserved targets mapped to {count} shared tiles ({bytes} bytes)");
+    }
+}
