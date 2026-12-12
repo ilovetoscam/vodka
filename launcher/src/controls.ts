@@ -530,7 +530,7 @@ export const friendlyDescriptions: Record<string, string> = {
   resolution: 'Higher resolutions look sharper and use more video memory.',
   frame_rate: 'Limits FPS for steadier motion.',
   upscaler: 'Boosts FPS by rendering fewer pixels.',
-  upscaler_mode: 'Choose Quality for detail, Performance for speed or DLAA for native resolution.',
+  upscaler_mode: 'Choose Quality for detail, Performance for speed or DLAA / FSR Native AA for native resolution.',
   ray_reconstruction: 'Uses DLSS to reduce noise in reflections and lighting.',
   upscaler_sharpening: 'Adjusts edge sharpness after upscaling.',
   upscaler_sharpener: 'RCAS reduces halos. CAS brings out fine detail.',
@@ -716,7 +716,7 @@ function outputSize(profile: string, resolution: string): string {
 
 export function allowsNative(profile: string, resolution: string, upscaler: string, nvidia: boolean): boolean {
   if (profile !== 'series-s') return true
-  return nvidia && (upscaler === 'dlss' || upscaler === 'default')
+  return (upscaler === 'fsr' || upscaler === 'default' || (upscaler === 'dlss' && nvidia))
     && seriesSNative.has(outputSize(profile, resolution))
 }
 
@@ -732,7 +732,7 @@ export function renderDimensions(profile: string, resolution: string, mode: stri
   const effective = mode === 'native' && !allowsNative(profile, resolution, upscaler, nvidia) ? 'quality' : mode
   const scale = renderScales.get(effective)
   if (!scale || !/^\d+x\d+$/.test(output) || !['dlss', 'fsr', 'xess'].includes(backend)) return ''
-  const unit = backend === 'dlss' && scale === 1 ? 1 : 16
+  const unit = (backend === 'dlss' || backend === 'fsr') && scale === 1 ? 1 : 16
   return output.split('x').map(Number).map(side =>
     Math.max(1, Math.min(Math.floor(side / unit), Math.round(side * Math.fround(scale) / unit))) * unit
   ).join('×')

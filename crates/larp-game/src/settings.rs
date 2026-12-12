@@ -454,7 +454,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_mode",
         page: Page::Picture,
         label: "Upscaler mode",
-        about: "Native uses DLAA with DLSS. Series S supports up to 2560x1440 (experimental). At 1920x1080, Quality renders at 1280x720.",
+        about: "Native uses DLAA with DLSS or Native AA with FSR. Series S supports up to 2560x1440 (experimental). At 1920x1080, Quality renders at 1280x720.",
         target: Target::UpscalerScale,
         choices: &[
             c("native", 1.0),

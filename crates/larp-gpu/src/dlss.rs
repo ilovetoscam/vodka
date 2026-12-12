@@ -152,7 +152,7 @@ pub fn render_pools_ready(width: u32, height: u32) {
 /// Limit native mode to the output presets through 1440p.
 fn native_allowed(console: Console, upscaler: u32, output: Option<(u32, u32)>) -> bool {
     console == Console::SeriesX
-        || (upscaler == DLSS
+        || (matches!(upscaler, DLSS | FSR)
             && matches!(output, Some((1280, 720 | 800) | (1664, 936) | (1680, 1050) | (1920, 1080 | 1200) | (2560, 1440))))
 }
 
@@ -164,7 +164,7 @@ pub fn native_available() -> bool {
 }
 
 // Keep the previous Series S guard for custom near-native scales. Only
-// exactly 1.0 opts into DLAA, including LARP_UPSCALER_SCALE overrides.
+// exactly 1.0 opts into DLAA or FSR Native AA, including LARP_UPSCALER_SCALE overrides.
 const NATIVE: f32 = 0.98;
 const QUALITY: f32 = 2.0 / 3.0;
 
@@ -366,7 +366,7 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
         if !SAID.swap(true, Relaxed) {
             tracing::warn!(
                 width, height, upscaler = name(upscaler_of(selected)),
-                "Series S native mode unavailable. Using Quality. DLAA requires DLSS, scale 1.0 \
+                "Series S native mode unavailable. Using Quality. Native requires DLSS or FSR, scale 1.0 \
                  and verified render pools at a supported output up to 2560x1440."
             );
         }
@@ -384,8 +384,8 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
 fn scaled_size(width: i32, height: i32, scale: f32, backend: u32) -> (i32, i32) {
     // Scaled render targets must agree with the number of full 16x16 tiles.
     // For example, 3440x1440 Balanced rounded to 1995x835 in 0.6.2 (#807).
-    // Native DLAA uses the output rectangle itself, including 1080-line modes.
-    let unit = if backend == DLSS && scale == 1.0 { 1 } else { GRID };
+    // Native DLAA or FSR AA uses the output rectangle itself, including 1080-line modes.
+    let unit = if matches!(backend, DLSS | FSR) && scale == 1.0 { 1 } else { GRID };
     let side = |output: i32| {
         let lines = (f64::from(output) * f64::from(scale) / f64::from(unit)).round() as i32;
         lines.min(output / unit).max(1) * unit
@@ -2058,21 +2058,25 @@ mod tests {
     }
 
     #[test]
-    fn series_s_native_requires_checked_pools_dlss_and_an_exact_supported_output() {
+    fn series_s_native_requires_checked_pools_dlss_or_fsr_and_an_exact_supported_output() {
         let s = Console::SeriesS;
         for (w, h) in [(1280, 720), (1280, 800), (1664, 936), (1680, 1050), (1920, 1080), (1920, 1200), (2560, 1440)] {
+            assert_eq!(resolved_scale(1.0, s, FSR, Some((w, h))), 1.0);
+            assert_eq!(scaled_size(w as i32, h as i32, 1.0, FSR), (w as i32, h as i32));
             assert_eq!(resolved_scale(1.0, s, DLSS, Some((w, h))), 1.0);
             assert_eq!(scaled_size(w as i32, h as i32, 1.0, DLSS), (w as i32, h as i32));
         }
         for output in [None, Some((0, 0)), Some((2560, 1600)), Some((3840, 2160))] {
+            assert_eq!(resolved_scale(1.0, s, FSR, output), QUALITY);
             assert!(!native_allowed(s, DLSS, output));
             assert_eq!(resolved_scale(1.0, s, DLSS, output), QUALITY);
         }
         let ok = Some((1280, 720));
-        for backend in [OWN, FSR, XESS] {
+        for backend in [OWN, XESS] {
             assert_eq!(resolved_scale(1.0, s, backend, ok), QUALITY);
         }
         for scale in [0.98, 0.99] {
+            assert_eq!(resolved_scale(scale, s, FSR, ok), QUALITY);
             assert_eq!(resolved_scale(scale, s, DLSS, ok), QUALITY);
         }
         for scale in [0.77, QUALITY, 0.58, 0.5, 1.0 / 3.0] {
@@ -2080,6 +2084,8 @@ mod tests {
         }
         assert_eq!(resolved_scale(1.0, Console::SeriesX, DLSS, None), 1.0);
         assert_eq!(resolved_scale(1.0, Console::SeriesX, FSR, None), 1.0);
+        assert_eq!(scaled_size(1920, 1080, 1.0, FSR), (1920, 1080));
+        assert_eq!(scaled_size(1920, 1080, QUALITY, FSR), (1280, 720));
     }
 
     #[test]

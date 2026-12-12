@@ -1032,7 +1032,8 @@ function renderUpscalerModeSelectHtml(id: string, disabled = false): string {
   const { console: profile, resolution } = config.launch
   const backend = settingValue('upscaler')
   const opts = ['default', ...choices].map(mode => {
-    const label = mode === 'default' ? t('Auto') : formatChoiceLabel(mode)
+    const fsr = backend === 'fsr' || (backend === 'default' && !isNvidiaGpu())
+    const label = mode === 'native' && fsr ? 'FSR Native AA' : mode === 'default' ? t('Auto') : formatChoiceLabel(mode)
     const size = renderDimensions(profile, resolution, mode, backend, isNvidiaGpu())
     return [mode, size ? `${label} · \u2066${size}\u2069` : label]
   })
@@ -1301,7 +1302,7 @@ function renderQuickGraphicsInner(): string {
       ${row(
         t('Upscaler'),
         displayChoice('upscaler_mode') !== settingValue('upscaler_mode') && up !== 'off'
-          ? t('DLAA is unavailable with these settings. Using Quality.')
+          ? t('DLAA / FSR Native AA is unavailable with these settings. Using Quality.')
           : t('Boosts FPS by rendering fewer pixels.'),
         renderSegmentedHtml('setting', 'upscaler', up, segmentedTitleControls.upscaler) +
           renderUpscalerModeSelectHtml('quick-upscaler-mode', up === 'off'),
@@ -1444,7 +1445,7 @@ function renderTitleSettingRow(def: Definition): string {
   const id = 'setting-' + def.key
   const desc = dim.disabled && dim.offHint ? dim.offHint
     : def.key === 'upscaler_mode' && isSeriesS() && !nativeAvailable()
-      ? 'Series S DLAA requires DLSS and a resolution up to 2560×1440.'
+      ? 'Series S Native AA requires DLSS / FSR and a resolution up to 2560×1440.'
       : friendlyDescriptions[def.key] ?? def.description
 
   let controlHtml = ''
