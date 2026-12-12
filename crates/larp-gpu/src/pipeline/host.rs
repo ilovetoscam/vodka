@@ -912,8 +912,15 @@ impl HostPipeline {
         }
         let can_fallback =
             !fallback && stages.iter().any(|&(s, _, q)| !q && s.translated().is_some_and(|t| t.replaced));
-        for &(s, _, quad) in &stages {
-            translation(s, quad, fallback)?;
+        // On Radeon, keep the pixel stage's constants ahead of the first
+        // stage's views. Use the same translation as the eventual binding.
+        let constants_first = stages.len() > 1 && larp_shader::emit::host_is_amd();
+        let mut params = Vec::new();
+        for &(s, visibility, quad) in &stages {
+            let t = translation(s, quad, fallback)?;
+            if constants_first {
+                push_constants(&mut params, t.host.user_data_dwords(), visibility);
+            }
         }
         let dxils: Vec<Option<Arc<[u8]>>> = stages.iter().map(|&(s, _, quad)| s.dxil_bytes(quad, fallback)).collect();
         if dxils.iter().any(Option::is_none) {
@@ -946,7 +953,7 @@ impl HostPipeline {
         let mut shared_sys_srvs: Vec<(u8, u32)> = Vec::new();
 
         // The root signature the translated shaders' bindings define.
-        let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
+        let mut next_constant = 0;
         // The ranges table parameters point at, alive until the root
         // signature is made.
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
@@ -973,18 +980,16 @@ impl HostPipeline {
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {
-                stage.user_data = Some((params.len() as u32, dwords));
-                params.push(D3D12_ROOT_PARAMETER1 {
-                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                        Constants: D3D12_ROOT_CONSTANTS {
-                            ShaderRegister: 0,
-                            RegisterSpace: USER_DATA_SPACE,
-                            Num32BitValues: dwords,
-                        },
-                    },
-                    ShaderVisibility: visibility,
-                });
+                let index = if constants_first {
+                    let index = next_constant;
+                    next_constant += 1;
+                    index
+                } else {
+                    let index = params.len() as u32;
+                    push_constants(&mut params, dwords, visibility);
+                    index
+                };
+                stage.user_data = Some((index, dwords));
             }
             for (slots, kind, out) in [
                 (
@@ -1743,6 +1748,23 @@ fn code_bytes<'a>(code: &'a D3D12_SHADER_BYTECODE) -> &'a [u8] {
     unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }
 }
 
+fn push_constants(params: &mut Vec<D3D12_ROOT_PARAMETER1>, dwords: u32, visibility: D3D12_SHADER_VISIBILITY) {
+    if dwords == 0 {
+        return;
+    }
+    params.push(D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            Constants: D3D12_ROOT_CONSTANTS {
+                ShaderRegister: 0,
+                RegisterSpace: USER_DATA_SPACE,
+                Num32BitValues: dwords,
+            },
+        },
+        ShaderVisibility: visibility,
+    });
+}
+
 /// Root signature flags tailored to the active stages of the pipeline.
 /// Denying unused stages lets NVIDIA's driver omit per-stage root-argument
 /// state updates and avoid IA setup on mesh or input-less vertex draws.
@@ -1966,6 +1988,29 @@ mod tests {
         assert_eq!(trace.measure(|| {}).0, "repeat");
         let recreated = BindTrace::with_threshold("same".into(), 1).unwrap();
         assert_eq!(recreated.measure(|| {}).0, "first");
+    }
+
+    #[test]
+    fn constants_skip_empty_stages_and_keep_register_and_visibility() {
+        for first in [D3D12_SHADER_VISIBILITY_VERTEX, D3D12_SHADER_VISIBILITY_MESH] {
+            for counts in [[0, 0], [0, 4], [8, 0], [8, 4]] {
+                let mut params = Vec::new();
+                let stages = [(counts[0], first), (counts[1], D3D12_SHADER_VISIBILITY_PIXEL)];
+                for (n, vis) in stages {
+                    push_constants(&mut params, n, vis);
+                }
+                let mut iter = params.iter();
+                for (n, vis) in stages.into_iter().filter(|(n, _)| *n > 0) {
+                    let p = iter.next().unwrap();
+                    assert_eq!(p.ParameterType, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS);
+                    assert_eq!(p.ShaderVisibility, vis);
+                    // SAFETY: push_constants initialized this arm.
+                    let data = unsafe { p.Anonymous.Constants };
+                    assert_eq!((data.ShaderRegister, data.RegisterSpace, data.Num32BitValues), (0, USER_DATA_SPACE, n));
+                }
+                assert!(iter.next().is_none());
+            }
+        }
     }
 
     #[test]
