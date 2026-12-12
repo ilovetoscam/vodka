@@ -2805,7 +2805,7 @@ fn mvfg_radeon_offscreen_pacer() {
             }
         }));
         init.wait();
-        let shown = crate::resource::HostTexture::for_reflection_test(color, crate::barriers::LAYOUT_COPY_SOURCE);
+        let shown = crate::resource::HostTexture::for_mvfg_test(color, crate::barriers::LAYOUT_COPY_SOURCE);
         let copies = Arc::new(InputCopies {
             made_for: [depth.GetDesc(), vectors.GetDesc()], depth, vectors,
         });
