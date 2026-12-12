@@ -13,7 +13,7 @@
 //! replacement swap chain (`fsrapirendermodule.cpp`).
 //!
 //! With LARP_FSR_PROXY=1 on native Radeon SDR, the swap chain calls
-//! generation during Present. The existing overlay is blended before Present.
+//! generation during Present. Separate interface planes can be composed after interpolation.
 //!
 //! On the default path a frame of the title's is given to it by three calls, in the order FSR 4
 //! requires (`frame-interpolation-ml.md`, "Call order"), all recorded at the
@@ -306,7 +306,7 @@ pub(crate) struct Frame<'a> {
     /// The title's picture, in the same state; and the generated one's
     /// texture, in the state of unordered access. Each is left as it was.
     pub picture: &'a ID3D12Resource,
-    pub output: &'a ID3D12Resource,
+    pub output: Option<&'a ID3D12Resource>,
     pub size: [u32; 2],
     pub format: DXGI_FORMAT,
     pub render: [u32; 2],
@@ -369,6 +369,9 @@ impl Context {
         if ffx::device_removed() {
             return Err("the host device is removed".to_owned());
         }
+        if proxy != f.output.is_none() {
+            return Err("only manual generation takes an output texture".into());
+        }
         let unfit = unfit_frame(
             self.size,
             self.max_render,
@@ -377,7 +380,7 @@ impl Context {
             dims(f.depth),
             dims(f.vectors),
             dims(f.picture),
-            dims(f.output),
+            f.output.map_or(f.size, dims),
         );
         if let Some(why) = unfit {
             return Err(format!("the frame is not given to the context: {why}"));
@@ -424,7 +427,7 @@ impl Context {
             return Ok(());
         }
         let mut outputs = [Resource::NONE; 4];
-        outputs[0] = ffx::resource(f.output, ffx::STATE_UNORDERED_ACCESS);
+        outputs[0] = ffx::resource(f.output.expect("manual output checked above"), ffx::STATE_UNORDERED_ACCESS);
         let (transfer, luminance) = transfer_and_luminance(f.format);
         let generate = Generate {
             header: Header::new(ffx::DISPATCH_FRAMEGENERATION),
@@ -467,6 +470,7 @@ fn generation_config(handle: ffx::Context, swap_chain: *mut c_void, frame: u64, 
 }
 
 /// `FFX_API_*_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_*_DX12` (`ffx_api_framegeneration_dx12.h`).
+const REGISTER_UI_RESOURCE: u64 = 0x0003_0002;
 const CREATE_SWAP_CHAIN: u64 = 0x0003_0006;
 const WAIT_FOR_PRESENTS: u64 = 0x0003_0007;
 const SWAP_CHAIN_VERSION: u64 = 0x0003_000B;
@@ -482,6 +486,21 @@ const SWAP_CHAIN_VERSION: u64 = 0x0003_000B;
 /// (`FFX_API_DESC_TYPE_OVERRIDE_VERSION = 5`) carrying the opaque `u64` ID
 /// returned by [`ffx::versions`].
 const SWAP_CHAIN_HEADERS_VERSION: u32 = 4 << 22;
+/// `FfxApiUiCompositionFlags`: premultiplied alpha (`planes.rs` uses `ONE`, `INV_SRC_ALPHA`)
+/// and synchronous internal copy inside `Present()` so our UI surface stays safe to reuse.
+const UI_PREMUL_ALPHA: u32 = 1 << 0;
+const UI_DOUBLE_BUFFER: u32 = 1 << 1;
+
+/// `ffxConfigureDescFrameGenerationSwapChainRegisterUiResourceDX12`.
+#[repr(C)]
+struct RegisterUiDesc {
+    header: Header,
+    ui_resource: Resource,
+    flags: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<RegisterUiDesc>() == 72);
+
 /// `ffxCreateContextDescFrameGenerationSwapChainForHwndDX12`.
 #[repr(C)]
 struct SwapChainDesc {
@@ -540,6 +559,17 @@ fn proxy_enabled(is_amd: bool, on_wine: bool) -> bool {
     parse_proxy_setting(setting.as_deref(), is_amd, on_wine)
 }
 
+/// Whether `LARP_FSR_PROXY_UI` uses AMD's separate UI composition pass when the
+/// title presents separate overlay planes (on unless `0`/`off`/`false`/`no`).
+pub(crate) fn proxy_ui_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_FSR_PROXY_UI")
+            .ok()
+            .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
 fn pick_swap_chain_version(offered: &[(u64, String)]) -> Option<(u64, &str)> {
     offered
         .iter()
@@ -570,6 +600,7 @@ pub(crate) struct Proxy {
     handle: ffx::Context,
     swap_chain: *mut c_void,
     generator: Option<Arc<Context>>,
+    registered_ui: Option<ID3D12Resource>,
 }
 
 // SAFETY: accessed only under the host presenter lock; callbacks are drained
@@ -606,7 +637,7 @@ impl Proxy {
             output: &mut output, hwnd, desc, fullscreen_desc: std::ptr::null(),
             factory: factory.as_raw(), queue: queue.as_raw(),
         };
-        let mut proxy = Self { handle: std::ptr::null_mut(), swap_chain: std::ptr::null_mut(), generator: None };
+        let mut proxy = Self { handle: std::ptr::null_mut(), swap_chain: std::ptr::null_mut(), generator: None, registered_ui: None };
         // SAFETY: `request` and its linked descriptors remain live across creation.
         let result = unsafe { (api.create)(&mut proxy.handle, &mut request.header, std::ptr::null()) };
         if result != OK || output.is_null() || proxy.handle.is_null() {
@@ -641,8 +672,52 @@ impl Proxy {
         Ok(())
     }
 
+    /// Registers (or clears) a backbuffer-sized premultiplied-alpha UI surface
+    /// in `NON_PIXEL_SHADER_RESOURCE | PIXEL_SHADER_RESOURCE`
+    /// (`STATE_PIXEL_COMPUTE_READ`, `UI_PREMUL_ALPHA | UI_DOUBLE_BUFFER`).
+    pub(crate) fn register_ui(&mut self, ui: Option<&ID3D12Resource>) -> bool {
+        if ui.is_none() && self.registered_ui.is_none() {
+            return true;
+        }
+        let Some(api) = ffx::api().filter(|_| !self.handle.is_null()) else {
+            return false;
+        };
+        let (ui_resource, flags) = match ui {
+            Some(tex) => (ffx::resource(tex, ffx::STATE_PIXEL_COMPUTE_READ), UI_PREMUL_ALPHA | UI_DOUBLE_BUFFER),
+            None => (Resource::NONE, 0),
+        };
+        let desc = RegisterUiDesc { header: Header::new(REGISTER_UI_RESOURCE), ui_resource, flags };
+        // SAFETY: live proxy context; `UI_DOUBLE_BUFFER` copies `ui_resource` inside `Present()`.
+        let result = unsafe { (api.configure)(&mut self.handle, &desc.header) };
+        if result == OK {
+            self.registered_ui = ui.cloned();
+            if ui.is_some() {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    tracing::info!("FSR proxy: separate premultiplied UI composition active (LARP_FSR_PROXY_UI=0 to blend on backbuffer)");
+                });
+            }
+            true
+        } else {
+            if ui.is_some() {
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| {
+                    tracing::warn!(result, "FSR proxy: RegisterUiResource failed; blending UI onto backbuffer (said once)");
+                });
+            } else {
+                static UNREG_WARNED: std::sync::Once = std::sync::Once::new();
+                UNREG_WARNED.call_once(|| {
+                    tracing::warn!(result, "FSR proxy: RegisterUiResource(None) failed; retaining registered state for retry (said once)");
+                });
+            }
+            false
+        }
+    }
+
+
     pub(crate) fn disable(&mut self) -> bool {
-        let Some(generator) = self.generator.as_ref() else { return true };
+        let cleared = self.register_ui(None);
+        let Some(generator) = self.generator.as_ref() else { return cleared };
         let Some(api) = ffx::api() else { return false };
         let swap_chain = self.swap_chain;
         let config = Configure {
@@ -661,7 +736,7 @@ impl Proxy {
             return false;
         }
         self.generator = None;
-        true
+        cleared
     }
 }
 
@@ -679,6 +754,7 @@ impl Drop for Proxy {
                 // Both shutdown paths failed. A late callback must never use a freed context.
                 tracing::error!(destroyed, "FSR proxy shutdown failed, retaining callback target");
                 std::mem::forget(self.generator.take());
+                std::mem::forget(self.registered_ui.take());
             }
             self.handle = std::ptr::null_mut();
         }
