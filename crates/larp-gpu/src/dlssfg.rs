@@ -2344,3 +2344,106 @@ fn proxy_uses_runtime_outputs_and_only_separates_full_size_planes() {
     assert!(separate_ui(true, true, 1));
     assert!(separate_ui(true, true, 2));
 }
+
+/// Run in an isolated test process. No game inputs or visible window.
+#[test]
+#[ignore = "requires native AMD, LARP_FSR_PROXY=1 and signed FidelityFX binaries under LARP_FSR_PATH"]
+fn proxy_dispatches_synthetic_frames_with_and_without_ui() {
+    use windows::Win32::Graphics::{Direct3D12::*, Dxgi::{*, Common::*}};
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    use windows::core::w;
+    use crate::fsrfg::{Context, Frame, Proxy, flags};
+
+    let host = crate::host::host().unwrap();
+    assert!(host.is_amd());
+    println!("{}", crate::ffx::prepare().unwrap());
+    let device = &host.device;
+    let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let size = [1280, 720];
+    let sample = DXGI_SAMPLE_DESC { Count: 1, Quality: 0 };
+    let make = |fmt| texture(&D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: size[0] as u64, Height: size[1], DepthOrArraySize: 1, MipLevels: 1,
+        Format: fmt, SampleDesc: sample, Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ..Default::default()
+    }, D3D12_RESOURCE_STATE_RENDER_TARGET).unwrap();
+    let depth = make(DXGI_FORMAT_R32_FLOAT);
+    let motion = make(DXGI_FORMAT_R16G16_FLOAT);
+    let ui = make(format);
+    let context = Arc::new(Context::make(size, format, size, flags(false, false, false, format)).unwrap());
+    println!("FG provider {}", context.provider);
+    let index = Generator::Fsr.index();
+    let baseline = GENERATED[index].load(Relaxed);
+    let errors = FAILED[index].load(Relaxed);
+    // SAFETY: hidden STATIC window on this thread. Release all per-frame
+    // references after the queue fence and drain callbacks before teardown.
+    unsafe {
+        let hwnd = CreateWindowExW(WS_EX_NOACTIVATE, w!("STATIC"), w!(""), WS_POPUP,
+            0, 0, 1280, 720, None, None, None, None).unwrap();
+        let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: size[0], Height: size[1], Format: format, SampleDesc: sample,
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT, BufferCount: 3,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD, ..Default::default()
+        };
+        let (chain, mut proxy) = Proxy::create(true, &factory, &queue, hwnd, &desc).expect("FidelityFX swap chain");
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        let first = chain.GetLastPresentCount().unwrap();
+        for n in 0..6u64 {
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            if n == 0 {
+                for (slot, resource, color, state) in [
+                    (0, &depth, [0.5; 4], INPUT_REST),
+                    (1, &motion, [0.0; 4], INPUT_REST),
+                    (2, &ui, [0.0, 0.25, 0.0, 0.25], PROXY_UI_REST),
+                ] {
+                    list.ClearRenderTargetView(host.rtv(slot, Some(resource), None), &color, None);
+                    list.ResourceBarrier(&[transition(resource, D3D12_RESOURCE_STATE_RENDER_TARGET, state)]);
+                }
+            }
+            let back: ID3D12Resource = chain.GetBuffer(chain.GetCurrentBackBufferIndex()).unwrap();
+            list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+            list.ClearRenderTargetView(host.rtv(3, Some(&back), None), &[n as f32 * 0.1, 0.0, 0.25, 1.0], None);
+            list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT)]);
+            let frame = Frame {
+                swap_chain: chain.as_raw(), depth: &depth, vectors: &motion, picture: &back, output: None,
+                size, format, render: size, jitter: [0.0; 2], vectors_scale: [1280.0, 720.0],
+                planes: [0.1, 1000.0], fov: 1.0, frame_ms: 16.67, reset: n == 0,
+                position: [0.0; 3], right: [1.0, 0.0, 0.0], up: [0.0, 1.0, 0.0], forward: [0.0, 0.0, 1.0],
+            };
+            proxy.arm(&context).unwrap();
+            context.generate(&list, &frame, true).unwrap();
+            list.Close().unwrap();
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            let has_ui = (2..4).contains(&n);
+            assert!(proxy.register_ui(has_ui.then_some(&ui)));
+            chain.Present(0, DXGI_PRESENT(0)).ok().unwrap();
+            queue.Signal(&fence, n + 1).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while fence.GetCompletedValue() < n + 1 {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(fence.GetCompletedValue(), n + 1);
+            println!("frame {n}, UI {has_ui}, callbacks {}", GENERATED[index].load(Relaxed) - baseline);
+        }
+        assert!(proxy.disable());
+        let count = chain.GetLastPresentCount().unwrap().wrapping_sub(first);
+        // The proxy forwards this to the real DXGI chain. Counts submissions,
+        // not display scanouts or their spacing.
+        println!("DXGI Present count after six sources: {count}");
+        assert_eq!(count, 12);
+        chain.ResizeBuffers(3, 960, 540, format, DXGI_SWAP_CHAIN_FLAG(0)).unwrap();
+        let resized = chain.GetDesc1().unwrap();
+        assert_eq!((resized.Width, resized.Height), (960, 540));
+        drop(proxy);
+        drop(chain);
+        DestroyWindow(hwnd).unwrap();
+        device.GetDeviceRemovedReason().unwrap();
+    }
+    assert_eq!(FAILED[index].load(Relaxed), errors);
+    assert_eq!(GENERATED[index].load(Relaxed) - baseline, 6);
+}
