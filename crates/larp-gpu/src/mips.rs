@@ -2395,10 +2395,38 @@ fn users_all_shown(m: &Mips, g: &Group) -> bool {
     }
 }
 
+// Adapted from vodka #670. Count actual probes, not empty texture slots.
+// Delay sorting for short scans. Duplicate heaps retain the first rank.
+fn sparse_heap_rank(sparse: &[u64], indexed: bool) -> impl Fn(u64) -> Option<usize> + '_ {
+    let eligible = indexed && (16..=COMPACT_HEAPS).contains(&sparse.len());
+    let remaining = std::cell::Cell::new(128usize);
+    let index = std::cell::OnceCell::new();
+    move |heap| {
+        if !eligible || remaining.get() != 0 {
+            remaining.set(remaining.get().saturating_sub(1));
+            return sparse.iter().position(|&h| h == heap);
+        }
+        let entries = index.get_or_init(|| {
+            let mut entries = [(0, 0); COMPACT_HEAPS];
+            for (rank, &id) in sparse.iter().enumerate() {
+                entries[rank] = (id, rank);
+            }
+            entries[..sparse.len()].sort_unstable();
+            entries
+        });
+        let entries = &entries[..sparse.len()];
+        let at = entries.partition_point(|&(h, _)| h < heap);
+        let &(h, rank) = entries.get(at)?;
+        (h == heap).then_some(rank)
+    }
+}
+
 /// What a look of the compaction moves out of the `sparse` heaps, in order
 /// (under the handles' lock); kept textures there are dropped here.
 fn compact(m: &mut Mips, sparse: &[u64]) -> Option<Vec<Group>> {
-    let rank = |heap: u64| sparse.iter().position(|&h| h == heap);
+    static INDEXED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let indexed = *INDEXED.get_or_init(|| std::env::var("LARP_MIP_HEAP_INDEX").as_deref() == Ok("1"));
+    let rank = sparse_heap_rank(sparse, indexed);
     // Kept textures there go first: nothing shows them.
     let frame = crate::frame::current();
     let dropped = m.store.drop_where(frame, |s| rank(s.hosted.heap()).is_some());
@@ -3715,6 +3743,19 @@ mod row_tests {
 #[cfg(test)]
 mod kept_limit_tests {
     use super::{compaction_pressure, kept_limit};
+
+    #[test]
+    fn heap_ranks_keep_first_match_across_index_activation() {
+        for len in 0..=super::COMPACT_HEAPS + 1 {
+            let heaps: Vec<_> = (0..len as u64).map(|k| (k * 71) % 53).collect();
+            for enabled in [false, true] {
+                let rank = super::sparse_heap_rank(&heaps, enabled);
+                for id in (0..128).cycle().take(384) {
+                    assert_eq!(rank(id), heaps.iter().position(|&h| h == id));
+                }
+            }
+        }
+    }
 
     #[test]
     fn heap_scans_require_pressure_or_an_explicit_override() {
