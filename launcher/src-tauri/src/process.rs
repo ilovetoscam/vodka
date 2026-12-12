@@ -482,6 +482,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     };
     if let Some(mult) = xess_fg_mult {
         child.env("LARP_XESS_FG", mult);
+    } else if saved_settings.get("frame_generator").map(String::as_str) == Some("mvfg") {
+        // A saved NVIDIA preference must not activate a second generator.
+        child.env_remove("LARP_MFG_UNLOCKER");
     } else if let Some(mfg) =
         resolve_mfg_unlocker(root, &paths.game_dir, launch, streamline_dir.is_some())?
     {

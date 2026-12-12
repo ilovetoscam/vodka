@@ -7767,6 +7767,12 @@ impl State {
             self.input_vertex = None;
         }
         if ran {
+            if vertices == 3 && instances == 1 && self.depth == 0 && crate::hudless::wanted()
+                && let &[target] = self.targets.as_slice()
+                && let Some(pipeline) = crate::pipeline::peek_host_pipeline(self.pipeline as This)
+            {
+                crate::hudless::before_target_draw(list, target as This, pipeline, true);
+            }
             let (count, from) = if cpu_rects {
                 (crate::indirect::expand_rect_vertices(vertices), 0)
             } else if expand_rects {

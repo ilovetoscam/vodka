@@ -78,3 +78,14 @@ test('an installed package with a mismatched hash still needs repair', () => {
   assert.deepEqual(plan.pending.map(p => p.id), ['fsr'])
   assert.equal(plan.verified, 2)
 })
+
+test('Radeon MVFG uses the built-in generator with no separate package', () => {
+  const available = [...packages, { id: 'mvfg', status: 'Missing' }]
+  for (const generation of ['2x', '3x', '4x']) {
+    const plan = runtimePlan(available, { vendorId: 0x1002 }, {
+      ...settings, upscaler: 'fsr', generator: 'mvfg', generation, unlocker: true,
+    })
+    assert.deepEqual(plan.recommended.map(p => p.id), ['agility', 'sdl', 'fsr'])
+    assert.equal(plan.pending.length, 0)
+  }
+})

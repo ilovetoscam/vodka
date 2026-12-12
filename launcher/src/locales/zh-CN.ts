@@ -1,5 +1,7 @@
 // Simplified Chinese launcher translations — originally contributed by @megumiss (PR #137).
 export default {
+  "Mvfg": "MVFG",
+  "MVFG": "MVFG",
   "Aircraft Pitch Forward": "机头下俯",
   "Lower the nose. Bind both pitch directions to use forward/back for throttle.": "压低机头。为两个俯仰方向都绑定按键后，即可用前进和后退键控制油门。",
   "Aircraft Pitch Back": "机头上仰",

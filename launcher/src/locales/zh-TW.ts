@@ -1,6 +1,8 @@
 // Traditional Chinese launcher translations.
 // Adapted from the Simplified Chinese catalog with OpenCC and Taiwan-specific wording.
 export default {
+  "Mvfg": "MVFG",
+  "MVFG": "MVFG",
   "Aircraft Pitch Forward": "機頭下俯",
   "Lower the nose. Bind both pitch directions to use forward/back for throttle.": "壓低機頭。為兩個俯仰方向都綁定按鍵後，即可用前進和後退鍵控制油門。",
   "Aircraft Pitch Back": "機頭上仰",

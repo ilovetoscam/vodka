@@ -1,4 +1,6 @@
 export default {
+  "Mvfg": "MVFG",
+  "MVFG": "MVFG",
   "Aircraft Pitch Forward": "Baixar o nariz",
   "Lower the nose. Bind both pitch directions to use forward/back for throttle.": "Baixa o nariz da aeronave. Atribua os dois sentidos de arfagem para controlar a potência com as teclas de avançar e recuar.",
   "Aircraft Pitch Back": "Levantar o nariz",

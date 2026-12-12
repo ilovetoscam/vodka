@@ -2434,6 +2434,8 @@ pub(crate) struct HostList {
     /// texture the list names alive until it is reset, even if the title
     /// releases the resource first.
     named: Mutex<FastMap<usize, Named>>,
+    /// Pending pre-interface copy, or zero.
+    hudless: AtomicU64,
     /// The layouts the list's title barriers leave their textures in, in
     /// recorded order: host copy, subresource range, host layout. Applied
     /// to the textures when the list is submitted
@@ -7636,6 +7638,7 @@ impl Host {
                 scratch: Mutex::default(),
                 named: Mutex::default(),
                 entries: Mutex::default(),
+                hudless: AtomicU64::new(0),
                 away: Mutex::default(),
                 twins: Mutex::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
@@ -11179,6 +11182,7 @@ impl Host {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
+                crate::hudless::submitted(list.hudless.swap(0, Ordering::Relaxed));
                 lists.push(Some((*list.list).clone()));
             }
             if send_title_list && can_append_prelude(unique && fold_barriers, write_mark, separate) && list.pending_close() {
@@ -12010,11 +12014,20 @@ impl Host {
 
 impl Drop for HostList {
     fn drop(&mut self) {
+        crate::hudless::discard(self.hudless.swap(0, Ordering::Relaxed));
         self.finish_pending_close();
     }
 }
 
 impl HostList {
+    pub(crate) fn hudless(&self) -> u64 {
+        self.hudless.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn mark_hudless(&self, id: u64) {
+        self.hudless.store(id, Ordering::Relaxed);
+    }
+
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
     fn stamps(&self) -> Option<&(ID3D12QueryHeap, ID3D12Resource)> {
@@ -12247,6 +12260,7 @@ impl HostList {
     /// What the list kept for its last recording goes. Only after the
     /// list's last submission finished.
     fn clear(&self) {
+        crate::hudless::discard(self.hudless.swap(0, Ordering::Relaxed));
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
         self.gpu_work.store(GPU_EMPTY, Ordering::Relaxed);
@@ -14750,7 +14764,7 @@ impl Host {
 
 /// The swap chain formats a presented texture can be copied into: its own
 /// family's.
-fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     Some(match format.0 {
         27..=32 => DXGI_FORMAT_R8G8B8A8_UNORM,
         87 | 90 | 91 => DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -15593,7 +15607,8 @@ impl Host {
         let xefg = crate::xefg::presents();
         let dlssfg_t0 = std::time::Instant::now();
         let mut source_marked = false;
-        let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now, p.fsr_proxy.as_mut(), &mut source_marked);
+        let hudless = crate::hudless::presented(texture);
+        let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now, hudless, p.fsr_proxy.as_mut(), &mut source_marked);
         if !dlssfg_presented && let Some(proxy) = &mut p.fsr_proxy && !proxy.disable() {
             return None;
         }
@@ -18431,5 +18446,12 @@ mod removal_report_tests {
         assert!(text.contains("; command 3 (op 42 DispatchMesh): first"), "{text}");
         assert!(text.contains("; command 5 (op 42 DispatchMesh): second"), "{text}");
         assert!(!text.contains("command 7"), "{text}");
+    }
+}
+
+#[cfg(test)]
+impl Host {
+    pub(crate) fn test_graphics_queue(&self) -> &ID3D12CommandQueue {
+        &self.queues[crate::queues::GRAPHICS]
     }
 }

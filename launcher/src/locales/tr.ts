@@ -1,4 +1,6 @@
 export default {
+  "Mvfg": "MVFG",
+  "MVFG": "MVFG",
   "Aircraft Pitch Forward": "Burnu aşağı indir",
   "Lower the nose. Bind both pitch directions to use forward/back for throttle.": "Burnu aşağı indirir. İleri ve geri tuşlarıyla gazı ayarlamak için her iki yunuslama yönüne de tuş atayın.",
   "Aircraft Pitch Back": "Burnu yukarı kaldır",

@@ -37,7 +37,7 @@ export function runtimePlan(packages: Package[], gpu: Hardware | undefined, sele
     if (selected.int8) wanted.add('dlss-int8')
   }
   if (!['default', 'off'].includes(selected.generation)) {
-    wanted.add(fg)
+    if (fg !== 'mvfg') wanted.add(fg)
     if (fg === 'dlss') {
       wanted.add('streamline')
       if (selected.unlocker) wanted.add('mfg')
