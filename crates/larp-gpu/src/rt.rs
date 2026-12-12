@@ -4015,6 +4015,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 DestBuffer: post_gpu + 8 * u64::from(s),
                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
             });
+            let _event = const { crate::pix::Event::new("RT.Build") }.begin(&l4);
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
         // Scoped to the built structures (and the layer's scratch, when ours):

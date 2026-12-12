@@ -261,6 +261,7 @@ pub(crate) unsafe fn record(list: &ID3D12GraphicsCommandList, prepared: &Prepare
 
 // SAFETY: caller supplies an open list and keeps prepared resources alive through execution.
 unsafe fn record_with(pass: &Pass, list: &ID3D12GraphicsCommandList, prepared: &Prepared) {
+    let _event = const { crate::pix::Event::new("Texture.Detile") }.begin(list);
     // SAFETY: the list is open, the resources live through the submission, and
     // prepare established row, source, and output bounds.
     unsafe {

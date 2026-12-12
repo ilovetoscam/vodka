@@ -5063,6 +5063,7 @@ impl State {
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
+        let _event = const { crate::pix::Event::new("dispatch") }.begin(&list.list);
         self.rect_indirect_cache = None;
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -5931,6 +5932,7 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+        let _event = const { crate::pix::Event::new("dispatch_mesh") }.begin(&list.list);
         self.rect_indirect_cache = None;
         if self.masked_out() {
             return;
@@ -7684,6 +7686,7 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
+        let _event = const { crate::pix::Event::new("draw") }.begin(&list.list);
         if self.masked_out() {
             return;
         }
@@ -7867,6 +7870,7 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
+        let _event = const { crate::pix::Event::new("draw_indexed") }.begin(&list.list);
         if self.masked_out() {
             return;
         }
@@ -7940,6 +7944,7 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        let _event = const { crate::pix::Event::new("execute_indirect") }.begin(&list.list);
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]

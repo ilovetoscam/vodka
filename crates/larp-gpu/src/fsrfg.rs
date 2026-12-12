@@ -372,6 +372,7 @@ impl Context {
         if proxy != f.output.is_none() {
             return Err("only manual generation takes an output texture".into());
         }
+        let _event = const { crate::pix::Event::new("FSR.Generate") }.begin(list);
         let unfit = unfit_frame(
             self.size,
             self.max_render,

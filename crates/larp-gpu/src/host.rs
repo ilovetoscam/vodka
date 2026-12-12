@@ -3244,7 +3244,8 @@ fn aftermath_wanted() -> bool {
 pub(crate) fn names_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        dred_hw_on() || aftermath_wanted() || std::env::var_os("LARP_NAME_OBJECTS").is_some()
+        dred_hw_on() || aftermath_wanted() || crate::pix::markers_on()
+            || std::env::var_os("LARP_NAME_OBJECTS").is_some()
     })
 }
 
