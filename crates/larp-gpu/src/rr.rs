@@ -7,6 +7,7 @@
 //! DLSS Super Resolution transparently on any frame whose G-buffer or HDR input is absent.
 
 mod convert;
+pub(crate) mod reflection;
 pub(crate) mod gbuffer;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::*};

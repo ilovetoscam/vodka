@@ -367,6 +367,7 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
+    reflection: Option<Box<(u64, crate::rr::reflection::Pair)>>,
     pipeline: usize,
     /// View heap, sampler heap.
     heaps: [usize; 2],
@@ -2965,6 +2966,7 @@ impl State {
     pub(crate) fn clear(&mut self) {
         use crate::host::Reuse;
         let State {
+            reflection,
             pipeline,
             heaps,
             graphics,
@@ -3039,6 +3041,7 @@ impl State {
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
         }
+        *reflection = None;
         *pipeline = 0;
         *heaps = [0; 2];
         graphics.reuse();
@@ -5104,7 +5107,10 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        self.observe_rr_dispatch(p);
+        if !self.reflection_dispatch(list, p) {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
         #[cfg(feature = "diagnostics")]
@@ -6048,6 +6054,62 @@ impl State {
             View::Shader(r, _) | View::Unordered(r, ..) => Some(r),
             _ => None,
         }
+    }
+
+    fn reflection_dispatch(&mut self, list: &HostList, p: &HostPipeline) -> bool {
+        self.observe_rr_dispatch(p);
+        if !crate::rr::reflection::enabled() || list.compute {
+            return true;
+        }
+        let Some(stage) = p.stages.first() else { return true };
+        let producer = match stage.shader.hash.as_str() {
+            "63381c3250b287fa" => true,
+            "71883e40620a567a" => false,
+            "ff6fdf23ce0b9048" => {
+                // The second filter's hit-distance binding is not verified.
+                self.reflection = None;
+                return true;
+            }
+            _ => return true,
+        };
+        let prior = self.reflection.take().map(|b| *b);
+        if !producer && !matches!(prior, Some((id, _)) if id == list.id()) {
+            return true;
+        }
+        let kind = if producer { ResourceType::Uav } else { ResourceType::Srv };
+        let translated = stage.translated();
+        if translated.replaced {
+            return true;
+        }
+        let resources = translated.used.iter().filter_map(|u| {
+            if u.root != RootType::Table || u.kind != kind {
+                return None;
+            }
+            let &Root::Table(table) = self.roots_ref(true).get(usize::from(u.slot))? else { return None };
+            let view = crate::descriptor::view(table.checked_add(u64::from(u.table_offset_dwords) * 4)?)?;
+            let (resource, desc) = match (producer, view) {
+                (true, View::Unordered(r, 0, d)) | (false, View::Shader(r, d)) => (r, d),
+                _ => return None,
+            };
+            let held = crate::resource::held_texture(resource)?;
+            let copy = crate::resource::host_copy_made(held.get())?;
+            // A typeless reinterpretation or packed integer view is not radiance.
+            if let Some(words) = desc {
+                // SAFETY: the live host copy owns the D3D12 resource.
+                let format = unsafe { copy.texture.GetDesc() }.Format.0 as u32;
+                if crate::resource::pc_format(words[0]) != format {
+                    return None;
+                }
+            }
+            Some((u.slot, u.table_offset_dwords, copy))
+        });
+        if producer {
+            self.reflection = crate::rr::reflection::Pair::from_outputs(resources).map(|pair| Box::new((list.id(), pair)));
+        } else if let Some((_, pair)) = prior && pair.resolve(list, resources.map(|(_, _, tex)| tex)) {
+            self.after_foreign(list);
+            return self.bind(list, p, true);
+        }
+        true
     }
 
     fn observe_rr_dispatch(&self, p: &HostPipeline) {
@@ -8156,8 +8218,9 @@ impl State {
             why("prepare failed");
             return false;
         }
-        if exec_kind == DISPATCH {
-            self.observe_rr_dispatch(p);
+        if exec_kind == DISPATCH && !self.reflection_dispatch(list, p) {
+            why("rebind after reflection filter failed");
+            return false;
         }
         // Any dispatch/mesh or storing draw could modify indirect buffers read later.
         if matches!(kind, DISPATCH | MESH) || p.stages.iter().any(|s| s.translated().stores) {

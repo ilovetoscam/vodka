@@ -276,7 +276,7 @@ fn ring_descriptors(slots: usize) -> u32 {
 
 /// Where slot `slot`'s views start in the heap, for descriptors `step`
 /// bytes apart.
-fn slot_offset(slot: usize, step: usize) -> usize {
+pub(super) fn slot_offset(slot: usize, step: usize) -> usize {
     slot * VIEWS as usize * step
 }
 
@@ -320,7 +320,7 @@ fn view_heap(device: &ID3D12Device, descriptors: u32) -> windows::core::Result<I
 
 /// The heap and slot this conversion writes its views to: a slot of the
 /// ring, held by `list` until it has run.
-fn views_slot(list: &HostList, device: &ID3D12Device) -> windows::core::Result<(ID3D12DescriptorHeap, usize)> {
+pub(super) fn views_slot(list: &HostList, device: &ID3D12Device) -> windows::core::Result<(ID3D12DescriptorHeap, usize)> {
     let mut ring = RING.lock().unwrap_or_else(|e| e.into_inner());
     let mut grown = None;
     let taken = ring_slot(&mut ring.0, |slots| {
@@ -436,7 +436,7 @@ const DEFAULT_HEAP: D3D12_HEAP_PROPERTIES = D3D12_HEAP_PROPERTIES {
 };
 
 /// A guide texture, counted in the memory account until it is destroyed.
-fn create_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> windows::core::Result<ID3D12Resource> {
+pub(super) fn create_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> windows::core::Result<ID3D12Resource> {
     let mut texture: Option<ID3D12Resource> = None;
     // SAFETY: committed texture created in `D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE` (`LAYOUT_SHADER_RESOURCE`).
     unsafe {
