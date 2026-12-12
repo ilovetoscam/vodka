@@ -82,6 +82,23 @@ fn look_locked() -> bool {
     BLOCK_LOCKED.load(Ordering::Acquire) || MENU_LOCKED.load(Ordering::Acquire)
 }
 
+/// Opt-in rotation-only reprojection for native Radeon. Keep NGX independent.
+pub(crate) fn radeon_rotation() -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    *ASKED.get_or_init(|| std::env::var("LARP_FRAME_WARP_RADEON").as_deref() == Ok("1"))
+        && larp_shader::emit::host_is_amd() && !crate::host::on_wine()
+}
+
+fn rotation_matrix(view: &View, yaw: f64, pitch: f64) -> [f32; 16] {
+    use crate::dlssfg::mul;
+    let mut latest = orbit_view(view, yaw, pitch, 0.0).to_world;
+    let mut rendered = view.from_world;
+    // Rotate rays about the eye. A direction has no camera translation.
+    latest[3] = [0.0, 0.0, 0.0, 1.0];
+    rendered[3] = latest[3];
+    to_f32_16(&mul(&mul(&view.from_clip, &mul(&latest, &rendered)), &view.to_clip))
+}
+
 /// Live telemetry counters (lock-free reads for expanded F9 overlay & F10 status).
 static LAST_GPU_US: AtomicU32 = AtomicU32::new(0);
 static LAST_AGE_MS_X10: AtomicU32 = AtomicU32::new(0);
@@ -139,7 +156,7 @@ pub fn mode() -> Mode {
 /// Fast-path check: true when Reflex 2 Frame Warp is enabled.
 #[inline]
 pub fn active() -> bool {
-    MODE.load(Ordering::Relaxed) != Mode::Off as u8
+    MODE.load(Ordering::Relaxed) != Mode::Off as u8 || radeon_rotation()
 }
 
 /// Whether `dlssfg::dispatched` should capture depth + camera inputs for Frame Warp.
@@ -174,7 +191,7 @@ pub(crate) fn overlay_stats() -> Option<OverlayStats> {
         return None;
     }
     let backend = ACTIVE_BACKEND.load(Ordering::Relaxed);
-    let missing_dll = backend == 0 && latewarp_dll_path().is_none();
+    let missing_dll = !radeon_rotation() && backend == 0 && latewarp_dll_path().is_none();
     Some(OverlayStats {
         backend,
         missing_dll,
@@ -190,6 +207,9 @@ pub(crate) fn overlay_stats() -> Option<OverlayStats> {
 pub fn status() -> String {
     if !active() {
         return String::new();
+    }
+    if radeon_rotation() {
+        return "Radeon rotation only (SDR, no frame generation)".to_owned();
     }
     if ACTIVE_BACKEND.load(Ordering::Relaxed) == 0 && latewarp_dll_path().is_none() {
         return "nvngx_latewarp.dll not found (place in dlss/ or streamline/)".to_owned();
@@ -1314,6 +1334,33 @@ impl FrameWarpEngine {
         }
     }
 
+    fn rotate(
+        &mut self, host: &Host, list: &ID3D12GraphicsCommandList, input: &ID3D12Resource,
+        state: D3D12_RESOURCE_STATES, size: [u32; 2], format: DXGI_FORMAT, matrix: &[f32; 16],
+    ) -> Option<ID3D12Resource> {
+        if !self.ensure_output(&host.device, size, format) {
+            return None;
+        }
+        let output = self.output.as_ref()?;
+        let read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        let write = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        // SAFETY: input and output are live, distinct SDR textures. Restore both even if PSO creation fails.
+        unsafe {
+            list.ResourceBarrier(&[transition(input, state, read), transition(output, D3D12_RESOURCE_STATE_COPY_SOURCE, write)]);
+        }
+        let ok = crate::planes::draw(host, list, output, size, format, input, format, false, Some(matrix));
+        // SAFETY: the pass leaves both textures in their draw states.
+        unsafe {
+            list.ResourceBarrier(&[transition(input, read, state), transition(output, write, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        }
+        if !ok {
+            return None;
+        }
+        ACTIVE_BACKEND.store(2, Ordering::Relaxed);
+        WARPED_FRAMES.fetch_add(1, Ordering::Relaxed);
+        Some(output.clone())
+    }
+
     fn ensure_output(&mut self, device: &ID3D12Device, size: [u32; 2], fmt: DXGI_FORMAT) -> bool {
         if self.output.is_some() && self.out_size == size && self.out_fmt == fmt {
             return true;
@@ -1336,7 +1383,7 @@ impl FrameWarpEngine {
                 Quality: 0,
             },
             Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            Flags: if radeon_rotation() { D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET } else { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS },
             ..Default::default()
         };
         let mut out: Option<ID3D12Resource> = None;
@@ -1427,7 +1474,13 @@ pub(crate) fn record_warp(
     inputs: &WarpFrameInputs,
     fg_active: bool,
 ) -> Option<ID3D12Resource> {
-    if mode() == Mode::Off {
+    let rotation = radeon_rotation();
+    if rotation && (fg_active || crate::dlssfg::generated_each() != 0
+        || !matches!(color_fmt, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM))
+    {
+        return None;
+    }
+    if !rotation && mode() == Mode::Off {
         return None;
     }
     if fg_active && !WITH_FG.load(Ordering::Relaxed) {
@@ -1464,6 +1517,25 @@ pub(crate) fn record_warp(
     }
 
     let mut eng = engine().lock().unwrap_or_else(|e| e.into_inner());
+    if rotation {
+        if !pred.trusted || !turn_deg.is_finite() || turn_deg > 1.9 {
+            return None;
+        }
+        let matrix = rotation_matrix(&inputs.view, dyaw, dpitch);
+        // SAFETY: the source is held by the caller through this submission.
+        let desc = unsafe { hudless_tex.GetDesc() };
+        let compatible = desc.Format == color_fmt || matches!((desc.Format, color_fmt),
+            (DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM)
+            | (DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM));
+        if !matrix.iter().all(|v| v.is_finite()) || !compatible
+            || desc.Flags.contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
+            || desc.Width != u64::from(out_size[0]) || desc.Height != out_size[1]
+            || desc.SampleDesc.Count != 1 || desc.DepthOrArraySize != 1 || desc.MipLevels != 1
+        {
+            return None;
+        }
+        return eng.rotate(host, list, hudless_tex, hudless_state, out_size, color_fmt, &matrix);
+    }
     if !eng.ngx_tried {
         eng.ngx_tried = true;
         eng.ngx = NgxLatewarpState::new();
@@ -1575,6 +1647,78 @@ pub(crate) fn record_warp(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a native AMD D3D12 device and LARP_FRAME_WARP_RADEON=1"]
+    fn radeon_rotation_moves_a_synthetic_edge_before_composition() {
+        use windows::Win32::Foundation::RECT;
+        let host = crate::host::host().unwrap();
+        assert!(radeon_rotation());
+        let device = &host.device;
+        let mut engine = FrameWarpEngine::new();
+        let size = [128, 64];
+        let fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+        assert!(engine.ensure_output(device, size, fmt));
+        let input = engine.output.take().unwrap();
+        let src = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        let rt = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        // SAFETY: all inputs, targets, allocator and readback buffers stay live through the fence.
+        unsafe {
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            let target = host.rtv(0, Some(&input), None);
+            list.ResourceBarrier(&[transition(&input, src, rt)]);
+            list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
+            let half = [RECT { left: 64, top: 0, right: 128, bottom: 64 }];
+            list.ClearRenderTargetView(target, &[1.0; 4], Some(&half));
+            list.ResourceBarrier(&[transition(&input, rt, src)]);
+            let view = test_view([0.0; 3], 0.0, 0.0);
+            let samples = [0.0, 0.025].map(|yaw| {
+                let matrix = rotation_matrix(&view, yaw, 0.0);
+                let out = engine.rotate(host, &list, &input, src, size, fmt, &matrix).unwrap();
+                crate::capture::read_back(device, &list, &out).unwrap()
+            });
+            list.Close().unwrap();
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            host.run_own(&list, &fence, 1).unwrap();
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            while fence.GetCompletedValue() == 0 {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert_eq!(fence.GetCompletedValue(), 1);
+            let pixels = samples.map(|(buffer, footprint)| {
+                let mut ptr = std::ptr::null_mut();
+                buffer.Map(0, None, Some(&mut ptr)).unwrap();
+                let row = ptr.cast::<u8>().add(32 * footprint.Footprint.RowPitch as usize);
+                let values = [0, 63, 64, 127].map(|x| *row.add(x * 4));
+                buffer.Unmap(0, None);
+                values
+            });
+            println!("identity and yaw samples: {pixels:?}");
+            assert_eq!(pixels, [[0, 0, 255, 255], [0, 255, 255, 255]]);
+        }
+    }
+
+    #[test]
+    fn rotation_only_maps_latest_rays_back_to_the_rendered_camera() {
+        let project = |m: [f32; 16], x: f32, y: f32| {
+            let w = x * m[3] + y * m[7] + m[15];
+            [(x * m[0] + y * m[4] + m[12]) / w, (x * m[1] + y * m[5] + m[13]) / w]
+        };
+        let v = test_view([0.0; 3], 0.0, 0.0);
+        let same = rotation_matrix(&v, 0.0, 0.0);
+        for (x, y) in [(0.0, 0.0), (-1.0, 1.0), (1.0, -1.0)] {
+            let p = project(same, x, y);
+            assert!((p[0] - x).abs() < 1e-5 && (p[1] - y).abs() < 1e-5);
+        }
+        let turn = rotation_matrix(&v, 0.01, 0.0);
+        assert!((project(turn, 0.0, 0.0)[0] - 0.01f32.tan()).abs() < 1e-5);
+        assert!(project(rotation_matrix(&v, 0.0, 0.01), 0.0, 0.0)[1] > 0.0);
+        let far = test_view([1e6, -1e6, 25.0], 0.0, 0.0);
+        assert_eq!(rotation_matrix(&far, 0.01, 0.0), turn);
+    }
 
     fn test_view(pos: [f64; 3], yaw_right: f64, pitch_up: f64) -> View {
         let base = View {

@@ -850,6 +850,11 @@ mod sampler {
             out.push(("frame warp", "calibrating".into(), Tone::Dim));
             return out;
         }
+        if fw.backend == 2 || crate::framewarp::radeon_rotation() {
+            out.push(("frame warp", "Radeon rotation".into(), Tone::Dim));
+            out.push(("input age", format!("{:.1} ms", fw.age_ms), Tone::Value));
+            return out;
+        }
         if fw.backend == 0 && fw.warped_frames == 0 {
             out.push(("frame warp", "Reflex 2 ready".into(), Tone::Dim));
             return out;

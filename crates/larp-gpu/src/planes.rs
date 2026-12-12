@@ -31,8 +31,12 @@ const SOURCE: &str = r#"
 Texture2D<float4> plane : register(t0);
 SamplerState stretch : register(s0);
 cbuffer Params : register(b0) {
+#ifdef ROTATION_WARP
+    row_major float4x4 to_source;
+#else
     float paper_white_nits;
     uint flags;
+#endif
 };
 struct Corner {
     float4 at : SV_Position;
@@ -50,6 +54,16 @@ float3 linear_to_pq(float3 nits) {
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
 }
 float4 texel(Corner c) : SV_Target {
+#ifdef ROTATION_WARP
+    // Inverse mapping: the latest screen ray in the rendered camera.
+    float2 ndc = c.uv * float2(2, -2) + float2(-1, 1);
+    float4 src = mul(float4(ndc, 0, 1), to_source);
+    float2 uv = (src.xy / max(src.w, 1e-5)) * float2(0.5, -0.5) + 0.5;
+    // Fade the displacement where the previous image has no coverage.
+    float2 edge = min(uv, 1.0 - uv);
+    float weight = smoothstep(0.0, 0.035, min(edge.x, edge.y));
+    return plane.SampleLevel(stretch, lerp(c.uv, uv, weight), 0);
+#else
     float4 col = plane.Sample(stretch, c.uv);
     // flags & 2: SDR UI plane over HDR10 PQ back buffer (un-premultiply before sRGB->PQ, then re-premultiply)
     if ((flags & 2u) != 0u) {
@@ -65,6 +79,7 @@ float4 texel(Corner c) : SV_Target {
         col.a = alpha;
     }
     return col;
+#endif
 }
 "#;
 
@@ -76,6 +91,7 @@ const VIEWS: u32 = 64;
 /// signature, and a pipeline for each back buffer format, blending or not
 /// (`None`: the host refused).
 struct Pass {
+    rotation: bool,
     views: ID3D12DescriptorHeap,
     cpu: usize,
     gpu: u64,
@@ -90,9 +106,11 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
-fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
+fn pass(device: &ID3D12Device, rotation: bool) -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
-    PASS.get_or_init(|| match Pass::new(device) {
+    static ROTATION: OnceLock<Option<Pass>> = OnceLock::new();
+    let slot = if rotation { &ROTATION } else { &PASS };
+    slot.get_or_init(|| match Pass::new(device, rotation) {
         Ok(pass) => Some(pass),
         Err(e) => {
             tracing::warn!(error = %e, "present planes: nothing to draw them with, only the first is shown, if it has the window's size");
@@ -103,7 +121,7 @@ fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
 }
 
 impl Pass {
-    fn new(device: &ID3D12Device) -> windows::core::Result<Pass> {
+    fn new(device: &ID3D12Device, rotation: bool) -> windows::core::Result<Pass> {
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         let range = D3D12_DESCRIPTOR_RANGE {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
@@ -126,7 +144,7 @@ impl Pass {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
-                        Num32BitValues: 2,
+                        Num32BitValues: if rotation { 16 } else { 2 },
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -167,6 +185,7 @@ impl Pass {
                 NodeMask: 0,
             })?;
             Ok(Pass {
+                rotation,
                 cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
                 gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
                 step: device.GetDescriptorHandleIncrementSize(kind),
@@ -199,7 +218,14 @@ impl Pass {
     fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> windows::core::Result<ID3D12PipelineState> {
         use windows::core::s;
         let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
-        let ps = crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1"))?;
+        let warp;
+        let source = if self.rotation {
+            warp = format!("#define ROTATION_WARP 1\n{SOURCE}");
+            warp.as_str()
+        } else {
+            SOURCE
+        };
+        let ps = crate::host::compile(source, s!("texel"), s!("ps_5_1"))?;
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
         let mut blending = D3D12_BLEND_DESC::default();
         blending.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
@@ -257,7 +283,21 @@ pub(crate) fn record(
     viewed: DXGI_FORMAT,
     blend: bool,
 ) -> bool {
-    let Some(pass) = pass(&host.device) else { return false };
+    draw(host, list, back, size, format, plane, viewed, blend, None)
+}
+
+pub(crate) fn draw(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    plane: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+    blend: bool,
+    rotation: Option<&[f32; 16]>,
+) -> bool {
+    let Some(pass) = pass(&host.device, rotation.is_some()) else { return false };
     let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
     let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
     let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -283,7 +323,11 @@ pub(crate) fn record(
         let hdr = crate::hdr::hdr_active();
         let flags: u32 = if hdr && blend { 2 } else if hdr { 1 } else { 0 };
         let constants = [crate::hdr::paper_white().to_bits(), flags];
-        list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
+        if let Some(matrix) = rotation {
+            list.SetGraphicsRoot32BitConstants(1, 16, matrix.as_ptr().cast(), 0);
+        } else {
+            list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
+        }
         list.OMSetRenderTargets(1, Some(&target), false, None);
         list.RSSetViewports(&[D3D12_VIEWPORT {
             TopLeftX: 0.0,
@@ -298,4 +342,14 @@ pub(crate) fn record(
         list.DrawInstanced(3, 1, 0, 0);
     }
     true
+}
+
+#[test]
+#[ignore = "requires a D3D12 device"]
+fn rotation_and_standard_plane_pipelines_compile() {
+    let host = crate::host::host().expect("D3D12 host");
+    for rotation in [false, true] {
+        let p = pass(&host.device, rotation).unwrap();
+        assert!(p.pipeline(&host.device, DXGI_FORMAT_R8G8B8A8_UNORM, false).is_some());
+    }
 }
