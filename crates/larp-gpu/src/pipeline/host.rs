@@ -2041,6 +2041,35 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a D3D12 device with mesh shader support"]
+    fn grouped_constants_create_distinct_cached_root_signatures() {
+        let host = crate::host::host().expect("D3D12 device");
+        for first in [D3D12_SHADER_VISIBILITY_VERTEX, D3D12_SHADER_VISIBILITY_MESH] {
+            let flags = root_flags(false, first == D3D12_SHADER_VISIBILITY_MESH, true, false, true);
+            let mut params = Vec::new();
+            push_constants(&mut params, 8, first);
+            params.push(D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                        ShaderRegister: u32::from(larp_shader::emit::SLOT_SHIFTS),
+                        RegisterSpace: ROOT_CBV_SPACE,
+                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            });
+            push_constants(&mut params, 4, D3D12_SHADER_VISIBILITY_PIXEL);
+            let (_, interleaved) = root_signature(&host.device, &params, &[], flags).unwrap();
+            params.swap(1, 2);
+            let (_, grouped) = root_signature(&host.device, &params, &[], flags).unwrap();
+            assert_ne!(interleaved, grouped);
+            let (_, repeated) = root_signature(&host.device, &params, &[], flags).unwrap();
+            assert!(Arc::ptr_eq(&grouped, &repeated));
+        }
+    }
+
+    #[test]
     fn serialize_mesh_and_shared_sys_srv_root_signature() {
         let range = D3D12_DESCRIPTOR_RANGE1 {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
